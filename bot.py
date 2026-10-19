@@ -8,8 +8,8 @@ import tempfile
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
-import feedparser
 import requests
+import feedparser
 
 
 # =========================================================
@@ -36,6 +36,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 MAX_NEWS = 30
 MAX_SELECTED_NEWS = 8
+TELEGRAM_LIMIT = 3800
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,31 +55,28 @@ SESSION.headers.update({
 # =========================================================
 
 RSS_FEEDS = {
-    "PIB India": (
-        "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1"
-    ),
+    "PIB India":
+        "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1",
 
-    "RBI": (
-        "https://www.rbi.org.in/pressreleases_rss.aspx"
-    ),
+    "RBI":
+        "https://www.rbi.org.in/pressreleases_rss.aspx",
 
-    "The Hindu - National": (
+    "The Hindu - National":
         "https://www.thehindu.com/news/national/"
-        "feeder/default.rss"
-    ),
+        "feeder/default.rss",
 
-    "The Hindu - Business": (
+    "The Hindu - Business":
         "https://www.thehindu.com/business/"
-        "feeder/default.rss"
-    ),
+        "feeder/default.rss",
 }
 
 
 # =========================================================
-# 3. TELEGRAM UTILITIES
+# 3. TELEGRAM MESSAGE SENDER
 # =========================================================
 
 def send_telegram(message):
+    """Send an HTML-formatted Telegram message."""
 
     url = (
         f"https://api.telegram.org/"
@@ -98,15 +96,23 @@ def send_telegram(message):
 
     response.raise_for_status()
 
-    data = response.json()
+    result = response.json()
 
-    if not data.get("ok"):
+    if not result.get("ok"):
         raise RuntimeError(
-            "Telegram rejected the message."
+            "Telegram message delivery failed."
         )
 
 
+def send_telegram_messages(messages):
+    """Send multiple messages when the bulletin is long."""
+
+    for message in messages:
+        send_telegram(message)
+
+
 def send_document(file_path, caption):
+    """Upload the daily bulletin document to Telegram."""
 
     url = (
         f"https://api.telegram.org/"
@@ -144,6 +150,7 @@ def send_document(file_path, caption):
 # =========================================================
 
 def clean_text(text):
+    """Remove HTML tags and normalize whitespace."""
 
     text = html.unescape(text or "")
 
@@ -162,7 +169,17 @@ def clean_text(text):
     return text.strip()
 
 
+def safe_html(text):
+    """Escape text before placing it inside Telegram HTML."""
+
+    return html.escape(
+        str(text or ""),
+        quote=True
+    )
+
+
 def get_publication_date(entry):
+    """Get a publication date when the RSS entry provides one."""
 
     published = (
         entry.get("published_parsed")
@@ -173,7 +190,6 @@ def get_publication_date(entry):
         return None
 
     try:
-
         return datetime(
             published.tm_year,
             published.tm_mon,
@@ -184,13 +200,12 @@ def get_publication_date(entry):
             tzinfo=timezone.utc,
         )
 
-    except (ValueError, TypeError):
-
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
 # =========================================================
-# 5. COLLECT NEWS
+# 5. COLLECT RECENT NEWS
 # =========================================================
 
 def collect_news():
@@ -207,7 +222,6 @@ def collect_news():
     for source, feed_url in RSS_FEEDS.items():
 
         try:
-
             response = SESSION.get(
                 feed_url,
                 timeout=25,
@@ -218,6 +232,13 @@ def collect_news():
             feed = feedparser.parse(
                 response.content
             )
+
+            if not feed.entries:
+                logging.warning(
+                    "No entries received from %s",
+                    source
+                )
+                continue
 
             for entry in feed.entries:
 
@@ -236,6 +257,12 @@ def collect_news():
                 if not title or not link:
                     continue
 
+                # Only allow HTTP/HTTPS source links.
+                if not link.startswith(
+                    ("https://", "http://")
+                ):
+                    continue
+
                 if link in seen_links:
                     continue
 
@@ -248,6 +275,11 @@ def collect_news():
                     entry
                 )
 
+                # Exclude old items when their publication
+                # date is known.
+                #
+                # Undated entries may be retained, but their
+                # recency cannot be independently confirmed.
                 if (
                     published_at
                     and published_at < cutoff
@@ -272,7 +304,7 @@ def collect_news():
         except Exception as error:
 
             logging.warning(
-                "Source unavailable (%s): %s",
+                "News source failed (%s): %s",
                 source,
                 type(error).__name__,
             )
@@ -286,7 +318,7 @@ def collect_news():
     )
 
     logging.info(
-        "Collected %s headlines.",
+        "Collected %d news items.",
         len(collected)
     )
 
@@ -326,78 +358,103 @@ def request_bulletin(provider, news):
             "API key is not configured."
         )
 
-    prompt = f"""
-You are a careful current-affairs editor for Indian
-banking examinations: SBI PO and IBPS PO.
+    # Assign source numbers explicitly.
+    articles = []
 
-Create a DAILY HIGH-YIELD CURRENT AFFAIRS BULLETIN.
+    for index, item in enumerate(news, start=1):
+
+        articles.append({
+            "source_number": index,
+            "source": item["source"],
+            "headline": item["title"],
+            "description": item["description"],
+            "published_at": item["published_at"],
+        })
+
+    prompt = f"""
+You are an experienced current-affairs editor
+for Indian banking examinations, particularly
+SBI PO and IBPS PO.
+
+Create a concise DAILY HIGH-YIELD EXAM BULLETIN.
 
 SOURCE MATERIAL:
-{json.dumps(news, ensure_ascii=False)}
+{json.dumps(articles, ensure_ascii=False)}
 
-STRICT FACT RULES:
+========================
+STRICT ACCURACY RULES
+========================
 
-1. Use only information explicitly supported by the
-   supplied headlines and descriptions.
+1. Use only facts explicitly supported by the supplied
+   headlines and descriptions.
 
-2. Do not invent names, dates, amounts, rankings,
-   appointments, policy rates, schemes or facts.
+2. Never invent names, dates, figures, amounts, rankings,
+   appointments, policy rates, schemes or outcomes.
 
-3. Do not pretend to have read the full article.
+3. Do not pretend to have read the complete article.
 
-4. Do not infer details from a headline alone.
+4. A headline alone does not establish additional facts.
 
-5. Exclude stories that have little competitive-exam value,
-   such as routine local incidents, ordinary disruptions,
-   generic political accusations and crime reports,
-   unless there is a clearly supported major national
-   or policy significance.
+5. Exclude routine local incidents, ordinary transport
+   disruptions, generic political accusations and minor
+   crime reports unless a clear, major exam-relevant
+   significance is supported by the source material.
 
-6. Prioritize:
-   - Banking and Economy
-   - RBI and financial institutions
-   - Government schemes and policies
-   - Reports, rankings and indices
-   - National and International affairs
-   - Important appointments and awards
-   - Defence, Science and Technology
-   - Important Environment news
+6. Prioritize the following categories:
 
-7. Prefer official RBI and PIB announcements where
-   the supplied data supports the relevant information.
+   A. Banking & Economy
+   B. National & International
+   C. Government Schemes & Reports
+   D. Defence, Science & Technology
+   E. Environment
+   F. Appointments & Awards
 
-8. Do not invent a connection to banking or static GK.
+7. Give priority to banking, RBI, financial institutions,
+   monetary policy, government policy, important reports,
+   indices, major agreements and significant appointments.
 
-9. If information is too limited to produce a useful
-   factual exam point, exclude that story.
+8. Do not invent a banking connection for unrelated news.
 
-10. Return fewer stories rather than filling the bulletin
-    with weak or unsupported material.
+9. Do not invent static-GK connections from general memory.
 
-11. Never fabricate RBI policy rates. Do not provide
-    policy rates unless the supplied source explicitly
-    contains the rate and its context.
+10. Do not provide RBI policy rates unless the supplied
+    material explicitly states the rate and its context.
 
-12. Never create a false exam takeaway.
+11. If the source material does not contain enough detail
+    to create a reliable exam fact, exclude that story.
 
-OUTPUT:
-Return valid JSON only. No Markdown code fences.
-Use this structure:
+12. Return fewer stories instead of filling the bulletin
+    with low-value news.
+
+13. The original source number must be preserved.
+
+14. Do not repeat the same story.
+
+15. Do not use external knowledge to fill missing facts.
+
+========================
+OUTPUT FORMAT
+========================
+
+Return valid JSON only.
+
+Do not use Markdown code fences.
+
+Use this exact structure:
 
 {{
-  "date": "DD Month YYYY",
   "items": [
     {{
       "source_number": 1,
       "category": "Banking & Economy",
       "headline": "Concise factual headline",
-      "what_happened": "Short explanation supported by input",
+      "what_happened": "Short factual explanation",
       "exam_point": "One useful supported exam fact"
     }}
   ]
 }}
 
-CATEGORY MUST BE ONE OF:
+Allowed category names:
 
 - Banking & Economy
 - National & International
@@ -406,16 +463,17 @@ CATEGORY MUST BE ONE OF:
 - Environment
 - Appointments & Awards
 
-RULES FOR ITEMS:
+For every item:
 
-- Include the original source_number from the input.
+- source_number must match an input source number.
+- headline must preserve the original meaning.
+- what_happened should be concise and useful.
+- exam_point must be supported by the supplied input.
 - Include no more than {MAX_SELECTED_NEWS} items.
-- Keep explanations concise and useful.
-- Avoid repeating the same information.
-- The exam_point must be explicitly supported by the input.
-- If there are no suitable stories, return an empty items list.
-- Do not create a static GK fact from general memory.
-- Do not include fabricated statistics or extra details.
+- Return an empty items list if no story qualifies.
+
+Never fabricate a statistic, fact, appointment, date,
+policy rate or exam point.
 """
 
     response = SESSION.post(
@@ -430,9 +488,10 @@ RULES FOR ITEMS:
                 {
                     "role": "system",
                     "content": (
-                        "You are a strict factual editor. "
+                        "You are a strict factual editor "
+                        "for Indian competitive exams. "
                         "Return valid JSON only. "
-                        "Never invent information."
+                        "Never invent missing information."
                     ),
                 },
                 {
@@ -456,14 +515,14 @@ RULES FOR ITEMS:
         .get("content", "")
     )
 
-    if not isinstance(content, str):
+    if not isinstance(content, str) or not content.strip():
         raise RuntimeError(
-            "Invalid response from summary service."
+            "The bulletin service returned empty content."
         )
 
     content = content.strip()
 
-    # Handle accidental Markdown code fences.
+    # Remove accidental Markdown code fences.
     content = re.sub(
         r"^```(?:json)?\s*",
         "",
@@ -477,48 +536,54 @@ RULES FOR ITEMS:
         content,
     )
 
-    result = json.loads(content)
+    bulletin = json.loads(content)
 
-    if not isinstance(result, dict):
+    if not isinstance(bulletin, dict):
         raise RuntimeError(
-            "Invalid bulletin format."
+            "Invalid bulletin response."
         )
 
-    if not isinstance(result.get("items"), list):
+    if not isinstance(
+        bulletin.get("items"),
+        list
+    ):
         raise RuntimeError(
-            "Bulletin is missing its items list."
+            "The bulletin has no valid items list."
         )
 
-    return result
+    return bulletin
 
 
 def generate_bulletin(news):
 
-    for provider, key in [
+    providers = [
         ("openrouter", OPENROUTER_KEY),
         ("groq", GROQ_KEY),
-    ]:
+    ]
+
+    for provider, key in providers:
 
         if not key:
             continue
 
         try:
 
-            bulletin = request_bulletin(
+            result = request_bulletin(
                 provider,
                 news
             )
 
             logging.info(
-                "Bulletin generation successful."
+                "Bulletin generation completed."
             )
 
-            return bulletin
+            # Provider names are never included in Telegram posts.
+            return result
 
         except Exception as error:
 
             logging.warning(
-                "Bulletin generation failed (%s): %s",
+                "Bulletin service failed (%s): %s",
                 provider,
                 type(error).__name__,
             )
@@ -527,17 +592,19 @@ def generate_bulletin(news):
 
 
 # =========================================================
-# 7. VALIDATE AI OUTPUT AGAINST INPUT
+# 7. VALIDATE BULLETIN STRUCTURE
 # =========================================================
 
 def validate_bulletin(bulletin, news):
+    """
+    Validate categories and source references.
+
+    Note: structural validation does not independently
+    prove that every AI-generated statement is true.
+    """
 
     if not bulletin:
         return []
-
-    valid_source_numbers = set(
-        range(1, len(news) + 1)
-    )
 
     allowed_categories = {
         "Banking & Economy",
@@ -560,10 +627,11 @@ def validate_bulletin(bulletin, news):
             source_number = int(
                 item.get("source_number")
             )
+
         except (ValueError, TypeError):
             continue
 
-        if source_number not in valid_source_numbers:
+        if not 1 <= source_number <= len(news):
             continue
 
         if source_number in seen_sources:
@@ -586,7 +654,10 @@ def validate_bulletin(bulletin, news):
             item.get("exam_point", "")
         )
 
-        if not headline or not explanation or not exam_point:
+        if not headline:
+            continue
+
+        if not explanation or not exam_point:
             continue
 
         original = news[source_number - 1]
@@ -595,8 +666,8 @@ def validate_bulletin(bulletin, news):
             "source_number": source_number,
             "category": category,
             "headline": headline[:400],
-            "what_happened": explanation[:1200],
-            "exam_point": exam_point[:600],
+            "what_happened": explanation[:1000],
+            "exam_point": exam_point[:500],
             "source": original["source"],
             "link": original["link"],
         })
@@ -610,7 +681,7 @@ def validate_bulletin(bulletin, news):
 
 
 # =========================================================
-# 8. TELEGRAM HTML FORMAT
+# 8. TELEGRAM BULLETIN FORMATTER
 # =========================================================
 
 CATEGORY_STYLE = {
@@ -623,39 +694,38 @@ CATEGORY_STYLE = {
 }
 
 
-def safe_html(text):
+def build_telegram_messages(items, today):
+    """
+    Build HTML messages and split only at section boundaries,
+    so Telegram HTML tags are not cut in the middle.
+    """
 
-    return html.escape(
-        str(text or ""),
-        quote=True,
+    header = (
+        "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b> 🪷\n"
+        f"📅 <b>{safe_html(today)}</b>\n"
+        "🏦 <b>BANKING &amp; GA EXAM BULLETIN</b>\n"
+        "🎯 SBI PO • IBPS PO\n\n"
+        "🏆 <b>HIGH-YIELD EXAM POINTS ONLY</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
     )
 
-
-def build_telegram_message(items, today):
-
-    lines = [
-        "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b> 🪷",
-        f"📅 <b>{safe_html(today)}</b>",
-        "🏦 <b>BANKING & GA EXAM BULLETIN</b>",
-        "🎯 SBI PO • IBPS PO",
-        "",
-        "🏆 <b>HIGH-YIELD EXAM POINTS ONLY</b>",
-        "━━━━━━━━━━━━━━━━━━",
-        "",
-    ]
+    footer = (
+        "\n━━━━━━━━━━━━━━━━━━\n"
+        "🪷 <b>Created by Ph</b>"
+    )
 
     if not items:
 
-        lines.extend([
-            "⚠️ No sufficiently useful stories passed "
-            "the current selection criteria.",
-            "",
-            "Please check official sources manually.",
-            "",
-            "🪷 <b>Created by Ph</b>",
-        ])
+        message = (
+            header
+            + "⚠️ No sufficiently useful stories passed "
+              "the current selection criteria.\n\n"
+              "Please check the original official sources "
+              "for additional information."
+            + footer
+        )
 
-        return "\n".join(lines)
+        return [message]
 
     grouped = {}
 
@@ -666,6 +736,7 @@ def build_telegram_message(items, today):
             []
         ).append(item)
 
+    blocks = []
     counter = 0
 
     for category, category_items in grouped.items():
@@ -675,70 +746,65 @@ def build_telegram_message(items, today):
             "🔹"
         )
 
-        lines.append(
-            f"{emoji} <b>{safe_html(category.upper())}</b>"
+        blocks.append(
+            f"{emoji} <b>{safe_html(category.upper())}</b>\n\n"
         )
-
-        lines.append("")
 
         for item in category_items:
 
             counter += 1
 
-            headline = safe_html(
-                item["headline"]
+            block = (
+                f"<b>{counter}. "
+                f"{safe_html(item['headline'])}</b>\n\n"
+                f"📌 <b>What happened?</b>\n"
+                f"{safe_html(item['what_happened'])}\n\n"
+                f"🎯 <b>Exam point:</b>\n"
+                f"{safe_html(item['exam_point'])}\n\n"
+                f'🔗 <a href="{safe_html(item["link"])}">'
+                f"Original source</a>\n"
+                "───────────────────\n\n"
             )
 
-            explanation = safe_html(
-                item["what_happened"]
-            )
+            blocks.append(block)
 
-            exam_point = safe_html(
-                item["exam_point"]
-            )
+    messages = []
+    current = header
 
-            link = safe_html(
-                item["link"]
-            )
+    for block in blocks:
 
-            lines.extend([
-                f"<b>{counter}. {headline}</b>",
-                "",
-                f"📌 {explanation}",
-                "",
-                f"🎯 <b>Exam Point:</b> {exam_point}",
-                "",
-                f'🔗 <a href="{link}">Original source</a>',
-                "",
-                "───────────────────",
-                "",
-            ])
+        # Reserve space for the footer.
+        if (
+            len(current) + len(block) + len(footer)
+            > TELEGRAM_LIMIT
+        ):
 
-    lines.extend([
-        "🧠 <b>REVISION STRATEGY</b>",
-        "Revise the important facts above. "
-        "Verify figures and dates from the original "
-        "official announcement before memorising them.",
-        "",
-        "━━━━━━━━━━━━━━━━━━",
-        "🪷 <b>Created by Ph</b>",
-    ])
+            if current != header:
+                messages.append(current.rstrip())
+                current = (
+                    "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b>\n"
+                    f"📅 <b>{safe_html(today)}</b>\n"
+                    "🏦 <b>BANKING &amp; GA EXAM BULLETIN</b>\n\n"
+                )
 
-    message = "\n".join(lines)
+            # A single block should normally fit because
+            # the AI output fields are length-limited.
+            if (
+                len(current) + len(block) + len(footer)
+                > TELEGRAM_LIMIT
+            ):
+                block = (
+                    block[:1800]
+                    + "\n\n"
+                )
 
-    # Telegram sendMessage has a 4096-character limit.
-    # Keep the post below that limit.
-    if len(message) > 3900:
+        current += block
 
-        message = message[:3850]
+    current += footer
 
-        # Avoid cutting through an HTML entity.
-        message += (
-            "\n\n━━━━━━━━━━━━━━━━━━\n"
-            "🪷 <b>Created by Ph</b>"
-        )
+    messages.append(current)
 
-    return message
+    return messages
 
 
 # =========================================================
@@ -746,6 +812,7 @@ def build_telegram_message(items, today):
 # =========================================================
 
 def rtf_escape(text):
+    """Escape Unicode text for an RTF document."""
 
     text = str(text or "")
 
@@ -757,17 +824,318 @@ def rtf_escape(text):
 
         if character == "\\":
             result.append(r"\\")
+
         elif character == "{":
             result.append(r"\{")
+
         elif character == "}":
             result.append(r"\}")
+
         elif character == "\n":
             result.append(r"\line ")
+
+        elif character == "\r":
+            continue
+
+        elif character == "\t":
+            result.append(r"\tab ")
+
         elif code < 128:
             result.append(character)
+
+        elif code <= 0xFFFF:
+
+            signed = (
+                code if code < 32768
+                else code - 65536
+            )
+
+            result.append(
+                r"\u" + str(signed) + "?"
+            )
+
         else:
-            # RTF Unicode escape; signed 16-bit representation.
-            if code <= 0xFFFF:
+            # Encode supplementary Unicode characters
+            # using a UTF-16 surrogate pair.
+
+            value = code - 0x10000
+
+            high = 0xD800 + (value >> 10)
+            low = 0xDC00 + (value & 0x3FF)
+
+            for unit in (high, low):
+
                 signed = (
-                    code if code < 32768
-                    else code - 655
+                    unit if unit < 32768
+                    else unit - 65536
+                )
+
+                result.append(
+                    r"\u" + str(signed) + "?"
+                )
+
+    return "".join(result)
+
+
+def create_rtf(items, today):
+    """Create a formatted current-affairs bulletin."""
+
+    parts = [
+        r"{\rtf1\ansi\deff0",
+        r"{\fonttbl{\f0 Arial;}}",
+        r"{\colortbl;"
+        r"\red0\green100\blue60;"
+        r"\red0\green70\blue160;"
+        r"\red190\green130\blue0;"
+        r"\red100\green60\blue150;}",
+        r"\viewkind4\uc1",
+        r"\f0\fs22",
+
+        r"\qc\b\cf1\fs32 ",
+        rtf_escape("DAILY CURRENT AFFAIRS BY PH"),
+        r"\b0\par",
+
+        r"\fs22 ",
+        rtf_escape(today),
+        r"\par",
+
+        r"\b ",
+        rtf_escape("SBI PO | IBPS PO"),
+        r"\b0\par\par",
+
+        r"\ql\b\cf1\fs28 ",
+        rtf_escape("HIGH-YIELD EXAM POINTS ONLY"),
+        r"\b0\cf0\fs22\par",
+
+        rtf_escape("=" * 45),
+        r"\par\par",
+    ]
+
+    if not items:
+
+        parts.extend([
+            rtf_escape(
+                "No sufficiently useful stories passed "
+                "the current selection criteria."
+            ),
+            r"\par",
+        ])
+
+    else:
+
+        grouped = {}
+
+        for item in items:
+
+            grouped.setdefault(
+                item["category"],
+                []
+            ).append(item)
+
+        counter = 0
+
+        for category, category_items in grouped.items():
+
+            if category == "Banking & Economy":
+                color = 1
+
+            elif category == "National & International":
+                color = 2
+
+            elif category == "Government Schemes & Reports":
+                color = 3
+
+            else:
+                color = 4
+
+            parts.extend([
+                r"\b\cf" + str(color) + r"\fs26 ",
+                rtf_escape(category.upper()),
+                r"\b0\cf0\fs22\par\par",
+            ])
+
+            for item in category_items:
+
+                counter += 1
+
+                parts.extend([
+                    r"\b ",
+                    rtf_escape(
+                        f"{counter}. {item['headline']}"
+                    ),
+                    r"\b0\par\par",
+
+                    r"\b ",
+                    rtf_escape("What happened: "),
+                    r"\b0 ",
+
+                    rtf_escape(
+                        item["what_happened"]
+                    ),
+
+                    r"\par\par",
+
+                    r"\b\cf2 ",
+                    rtf_escape("Exam point: "),
+                    r"\b0\cf0 ",
+
+                    rtf_escape(
+                        item["exam_point"]
+                    ),
+
+                    r"\par\par",
+
+                    r"\b ",
+                    rtf_escape("Source: "),
+                    r"\b0 ",
+
+                    rtf_escape(
+                        item["source"]
+                    ),
+
+                    r"\par",
+
+                    rtf_escape(
+                        item["link"]
+                    ),
+
+                    r"\par\par",
+
+                    rtf_escape("-" * 40),
+                    r"\par\par",
+                ])
+
+    parts.extend([
+        r"\qc\b\cf1\fs26 ",
+        rtf_escape("Created by Ph"),
+        r"\b0\cf0\fs22\par",
+        r"}",
+    ])
+
+    return "".join(parts)
+
+
+def save_rtf(items, today):
+
+    filename_date = datetime.now(IST).strftime(
+        "%d-%m-%Y"
+    )
+
+    filename = (
+        f"Daily_Banking_Bulletin_{filename_date}.rtf"
+    )
+
+    file_path = os.path.join(
+        tempfile.gettempdir(),
+        filename
+    )
+
+    content = create_rtf(
+        items,
+        today
+    )
+
+    # RTF content uses ASCII characters and Unicode escapes.
+    with open(
+        file_path,
+        "w",
+        encoding="ascii",
+    ) as document:
+
+        document.write(content)
+
+    return file_path
+
+
+# =========================================================
+# 10. MAIN PROGRAM
+# =========================================================
+
+def main():
+
+    today = datetime.now(IST).strftime(
+        "%d %B %Y"
+    )
+
+    logging.info(
+        "Starting Daily Current Affairs By Ph."
+    )
+
+    news = collect_news()
+
+    if not news:
+
+        message = (
+            "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b> 🪷\n"
+            f"📅 <b>{safe_html(today)}</b>\n\n"
+            "⚠️ No usable recent headlines were collected.\n\n"
+            "Please check the configured news sources.\n\n"
+            "🪷 <b>Created by Ph</b>"
+        )
+
+        send_telegram(message)
+
+        logging.info(
+            "No usable news was collected."
+        )
+
+        return
+
+    bulletin = generate_bulletin(news)
+
+    if bulletin is None:
+
+        # Do not send a fabricated bulletin if both
+        # summary providers fail.
+        send_telegram(
+            "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b> 🪷\n"
+            f"📅 <b>{safe_html(today)}</b>\n\n"
+            "⚠️ The bulletin service is temporarily "
+            "unavailable. No generated bulletin was sent.\n\n"
+            "Please try again later.\n\n"
+            "🪷 <b>Created by Ph</b>"
+        )
+
+        logging.error(
+            "All configured summary providers failed."
+        )
+
+        return
+
+    items = validate_bulletin(
+        bulletin,
+        news
+    )
+
+    messages = build_telegram_messages(
+        items,
+        today
+    )
+
+    send_telegram_messages(messages)
+
+    # Generate and send the RTF document.
+    file_path = save_rtf(
+        items,
+        today
+    )
+
+    try:
+
+        send_document(
+            file_path,
+            f"🪷 Daily Banking Exam Bulletin | {today}"
+        )
+
+    finally:
+
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+    logging.info(
+        "Daily bulletin and RTF document sent successfully."
+    )
+
+
+if __name__ == "__main__":
+    main()
