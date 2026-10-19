@@ -2,34 +2,25 @@ import os
 import re
 import json
 import html
+import time
+import random
 import logging
 import tempfile
-from datetime import datetime, timedelta
+import hashlib
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from xml.sax.saxutils import escape as xml_escape
+from urllib.parse import urlparse
 
 import requests
 import feedparser
-
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import mm
-from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-    PageBreak,
-    KeepTogether,
-)
 
 # =========================================================
 # CONFIGURATION
 # =========================================================
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID", "")
 
 OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY", "")
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
@@ -37,10 +28,15 @@ GROQ_KEY = os.getenv("GROQ_API_KEY", "")
 OPENROUTER_MODEL = os.getenv(
     "OPENROUTER_MODEL", "openai/gpt-4o-mini"
 )
-
 GROQ_MODEL = os.getenv(
     "GROQ_MODEL", "llama-3.3-70b-versatile"
 )
+
+# Optional image-generation endpoint.
+# Must be compatible with the configured provider/API.
+IMAGE_API_URL = os.getenv("IMAGE_API_URL", "")
+IMAGE_API_KEY = os.getenv("IMAGE_API_KEY", "")
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "")
 
 IST = ZoneInfo("Asia/Kolkata")
 NOW = datetime.now(IST)
@@ -48,11 +44,10 @@ TODAY = NOW.strftime("%d %B %Y")
 DATE_FILE = NOW.strftime("%d-%m-%Y")
 
 BOT_NAME = "Daily Current Affairs By Ph"
-FOOTER = "Created by Ph"
-
 MAX_FEED_ITEMS = 150
+MAX_AGE_DAYS = 4
 MAX_TELEGRAM_LENGTH = 3500
-MAX_NEWS_AGE_DAYS = 4
+MAX_IMAGES_PER_BULLETIN = 5
 
 SECTIONS = [
     "Banking & RBI",
@@ -75,110 +70,126 @@ SESSION.headers.update({
     "User-Agent": "DailyCurrentAffairsByPh/1.0"
 })
 
+
 # =========================================================
-# RSS NEWS SOURCES
+# RSS FEEDS
 # =========================================================
 
 RSS_FEEDS = [
-    (
-        "PIB",
-        "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1"
-    ),
-    (
-        "RBI",
-        "https://www.rbi.org.in/pressreleases_rss.xml"
-    ),
-    (
-        "The Hindu - National",
-        "https://www.thehindu.com/news/national/feeder/default.rss"
-    ),
-    (
-        "The Hindu - Business",
-        "https://www.thehindu.com/business/feeder/default.rss"
-    ),
-    (
-        "The Hindu - International",
-        "https://www.thehindu.com/news/international/feeder/default.rss"
-    ),
-    (
-        "The Hindu - Science",
-        "https://www.thehindu.com/sci-tech/feeder/default.rss"
-    ),
-    (
-        "Indian Express - India",
-        "https://indianexpress.com/section/india/feed/"
-    ),
-    (
-        "Indian Express - World",
-        "https://indianexpress.com/section/world/feed/"
-    ),
-    (
-        "Indian Express - Business",
-        "https://indianexpress.com/section/business/feed/"
-    ),
-    (
-        "Business Standard",
-        "https://www.business-standard.com/rss/latest.rss"
-    ),
-    (
-        "Economic Times - Economy",
-        "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms"
-    ),
-    (
-        "Economic Times - Banking",
-        "https://economictimes.indiatimes.com/industry/banking/finance/banking/rssfeeds/13358259.cms"
-    ),
-    (
-        "Livemint - Economy",
-        "https://www.livemint.com/rss/economy"
-    ),
+    ("PIB", "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1"),
+    ("RBI", "https://www.rbi.org.in/pressreleases_rss.xml"),
+    ("The Hindu National",
+     "https://www.thehindu.com/news/national/feeder/default.rss"),
+    ("The Hindu Business",
+     "https://www.thehindu.com/business/feeder/default.rss"),
+    ("The Hindu International",
+     "https://www.thehindu.com/news/international/feeder/default.rss"),
+    ("The Hindu Science",
+     "https://www.thehindu.com/sci-tech/feeder/default.rss"),
+    ("The Hindu Environment",
+     "https://www.thehindu.com/sci-tech/energy-and-environment/feeder/default.rss"),
+    ("Indian Express India",
+     "https://indianexpress.com/section/india/feed/"),
+    ("Indian Express World",
+     "https://indianexpress.com/section/world/feed/"),
+    ("Indian Express Business",
+     "https://indianexpress.com/section/business/feed/"),
+    ("Business Standard",
+     "https://www.business-standard.com/rss/latest.rss"),
+    ("Economic Times Economy",
+     "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms"),
+    ("Economic Times Banking",
+     "https://economictimes.indiatimes.com/industry/banking/finance/banking/rssfeeds/13358259.cms"),
+    ("Livemint Economy",
+     "https://www.livemint.com/rss/economy"),
 ]
 
+
 # =========================================================
-# COLLECT NEWS
+# TEXT HELPERS
 # =========================================================
 
 def clean_text(value):
-    value = re.sub(r"<[^>]+>", " ", value or "")
+    value = re.sub(r"<[^>]*>", " ", str(value or ""))
     value = html.unescape(value)
     return re.sub(r"\s+", " ", value).strip()
 
 
-def parse_published(entry):
-    parsed = entry.get("published_parsed")
+def safe_url(value):
+    if not value:
+        return False
 
-    if not parsed:
-        parsed = entry.get("updated_parsed")
+    parsed = urlparse(value)
+
+    return (
+        parsed.scheme in ("https", "http")
+        and bool(parsed.netloc)
+    )
+
+
+def parse_published(entry):
+    parsed = (
+        entry.get("published_parsed")
+        or entry.get("updated_parsed")
+    )
 
     if not parsed:
         return None
 
     try:
-        from datetime import timezone
-        from time import mktime
+        from calendar import timegm
 
-        dt = datetime.fromtimestamp(
-            mktime(parsed), tz=timezone.utc
+        result = datetime.fromtimestamp(
+            timegm(parsed),
+            timezone.utc,
         )
-        return dt.astimezone(IST)
+        return result.astimezone(IST)
     except (ValueError, OverflowError, OSError):
         return None
 
 
+def extract_image_url(entry):
+    candidates = []
+
+    for media in entry.get("media_content", []):
+        if isinstance(media, dict):
+            candidates.append(media.get("url", ""))
+
+    for media in entry.get("media_thumbnail", []):
+        if isinstance(media, dict):
+            candidates.append(media.get("url", ""))
+
+    for link in entry.get("links", []):
+        if (
+            isinstance(link, dict)
+            and "image" in link.get("type", "").lower()
+        ):
+            candidates.append(link.get("href", ""))
+
+    for candidate in candidates:
+        if safe_url(candidate):
+            return candidate
+
+    return ""
+
+
+# =========================================================
+# COLLECT NEWS
+# =========================================================
+
 def collect_news():
-    collected = []
+    articles = []
     seen_urls = set()
     seen_titles = set()
-
-    cutoff = NOW - timedelta(days=MAX_NEWS_AGE_DAYS)
+    cutoff = NOW - timedelta(days=MAX_AGE_DAYS)
 
     for source, feed_url in RSS_FEEDS:
         try:
-            logging.info("Reading feed: %s", source)
+            logging.info("Reading RSS: %s", source)
 
             response = SESSION.get(
                 feed_url,
-                timeout=20
+                timeout=20,
             )
             response.raise_for_status()
 
@@ -188,23 +199,15 @@ def collect_news():
                 title = clean_text(entry.get("title", ""))
                 url = entry.get("link", "").strip()
 
-                summary = clean_text(
-                    entry.get("summary", "")
-                )
-
-                if not title or not url:
-                    continue
-
-                if not url.startswith(("https://", "http://")):
+                if not title or not safe_url(url):
                     continue
 
                 published = parse_published(entry)
 
-                # Keep recent articles when their dates are available.
                 if published and published < cutoff:
                     continue
 
-                normalized_title = title.lower()
+                normalized_title = title.casefold()
 
                 if url in seen_urls:
                     continue
@@ -212,30 +215,38 @@ def collect_news():
                 if normalized_title in seen_titles:
                     continue
 
-                seen_urls.add(url)
-                seen_titles.add(normalized_title)
+                summary = clean_text(
+                    entry.get("summary", "")
+                )
 
-                collected.append({
+                image_url = extract_image_url(entry)
+
+                # A summary may be empty; the original article
+                # remains the source of truth.
+                articles.append({
                     "title": title,
-                    "summary": summary[:1500],
+                    "summary": summary[:1800],
                     "source": source,
                     "url": url,
                     "published": (
                         published.strftime("%d %b %Y")
                         if published else "Date unavailable"
                     ),
+                    "image_url": image_url,
                 })
+
+                seen_urls.add(url)
+                seen_titles.add(normalized_title)
 
         except Exception as exc:
             logging.warning(
-                "Feed unavailable (%s): %s",
+                "RSS failed for %s: %s",
                 source,
-                str(exc)[:200]
+                str(exc)[:250],
             )
 
-    logging.info("Collected %d articles", len(collected))
-
-    return collected[:MAX_FEED_ITEMS]
+    logging.info("Collected %d unique articles", len(articles))
+    return articles[:MAX_FEED_ITEMS]
 
 
 # =========================================================
@@ -265,19 +276,14 @@ def call_openrouter(prompt):
                 {
                     "role": "system",
                     "content": (
-                        "Return only valid JSON. "
+                        "Return valid JSON only. "
                         "Never invent facts, figures, dates, "
-                        "appointments, or source URLs."
+                        "people, events, or sources."
                     ),
                 },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
+                {"role": "user", "content": prompt},
             ],
-            "response_format": {
-                "type": "json_object"
-            },
+            "response_format": {"type": "json_object"},
         },
         timeout=120,
     )
@@ -309,18 +315,14 @@ def call_groq(prompt):
                 {
                     "role": "system",
                     "content": (
-                        "Return only valid JSON. "
-                        "Never invent facts or source URLs."
+                        "Return valid JSON only. "
+                        "Use only supplied facts. "
+                        "Never fabricate details."
                     ),
                 },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
+                {"role": "user", "content": prompt},
             ],
-            "response_format": {
-                "type": "json_object"
-            },
+            "response_format": {"type": "json_object"},
         },
         timeout=120,
     )
@@ -342,40 +344,40 @@ def generate_ai_json(prompt):
             result = provider(prompt)
 
             if result:
-                parsed = json.loads(result)
+                data = json.loads(result)
 
-                if isinstance(parsed, dict):
-                    return parsed
+                if isinstance(data, dict):
+                    return data
 
                 errors.append(
-                    f"{provider.__name__}: JSON root is not an object"
+                    f"{provider.__name__}: invalid JSON object"
                 )
 
         except Exception as exc:
             errors.append(
-                f"{provider.__name__}: {str(exc)[:250]}"
+                f"{provider.__name__}: {str(exc)[:200]}"
             )
             logging.exception(
-                "%s failed", provider.__name__
+                "AI provider %s failed",
+                provider.__name__,
             )
 
     raise RuntimeError(
-        "Both AI providers failed. " + " | ".join(errors)
+        "No AI provider returned valid JSON: "
+        + " | ".join(errors)
     )
 
 
 # =========================================================
-# GENERATE NEWS AND QUIZ
+# GENERATE NEWS BULLETIN AND QUIZ
 # =========================================================
 
 def generate_bulletin(articles):
     if not articles:
         raise RuntimeError(
-            "No RSS articles were collected. "
-            "Cannot generate a source-grounded bulletin."
+            "No source articles available; refusing to invent news."
         )
 
-    # The model receives numbered source material.
     source_material = []
 
     for index, article in enumerate(articles):
@@ -388,41 +390,38 @@ def generate_bulletin(articles):
         })
 
     prompt = f"""
-Create a high-quality Indian banking-exam current-affairs
-bulletin for SBI PO and IBPS PO mains.
+Prepare a current-affairs bulletin for Indian banking exams:
+SBI PO and IBPS PO mains.
 
-DATE: {TODAY}
+Date: {TODAY}
 
-Use exactly these eight section names:
+Use these exact sections:
 {json.dumps(SECTIONS, ensure_ascii=False)}
 
-NEWS RULES:
-1. Select at least 5 important stories per section when
-   suitable source material exists.
-2. Aim for 40 or more stories in total when supported.
-3. Never fabricate stories to fill a quota.
-4. Use only the supplied articles.
-5. Do not infer unsupported facts or figures.
-6. Each story must have a short headline, what happened,
-   and 2 to 4 concise exam points.
-7. source_index must point to the supplied article.
-8. Avoid duplicates and trivial news.
-9. Prefer important RBI, banking, economy, government,
-   international, reports, appointments, defence, science,
-   environment, and important-day news.
-10. If a section lacks credible stories, return fewer.
+NEWS REQUIREMENTS:
+- Target at least 5 important items per section if supported.
+- Aim for 40 items or more only when the sources justify it.
+- Never fill a quota with invented or trivial stories.
+- Use only the supplied articles.
+- Distinguish reported claims from confirmed facts.
+- Summaries should be concise and factual.
+- Give 2 to 4 useful exam points per story.
+- Every story must reference a valid source_index.
+- Avoid duplicates.
+- Keep a section empty if no suitable story exists.
 
-QUIZ RULES:
-1. Create 8 to 10 useful multiple-choice questions based
-   only on selected stories.
-2. Each question must have exactly 4 answer options.
-3. Exactly one option must be correct.
-4. Include a short factual explanation.
-5. Do not invent dates, figures, names, or facts.
-6. Include the source_index supporting each question.
+QUIZ REQUIREMENTS:
+- Create 8 to 10 exam-quality MCQs if supported.
+- Exactly 4 distinct options per question.
+- Exactly one correct option.
+- correct_option_id is zero-based (0, 1, 2, or 3).
+- Include a short explanation supported by source material.
+- Every question must include source_index.
+- Avoid ambiguous, opinion-based, or unsupported questions.
+- Include a supporting fact copied or closely paraphrased
+  from the supplied source material.
 
-Return a single JSON object with this exact structure:
-
+Return JSON:
 {{
   "sections": [
     {{
@@ -430,8 +429,8 @@ Return a single JSON object with this exact structure:
       "items": [
         {{
           "headline": "Headline",
-          "what_happened": "Short factual summary",
-          "exam_points": ["Point one", "Point two"],
+          "what_happened": "Factual summary",
+          "exam_points": ["Point 1", "Point 2"],
           "source_index": 0
         }}
       ]
@@ -439,16 +438,17 @@ Return a single JSON object with this exact structure:
   ],
   "quiz": [
     {{
-      "question": "Question text?",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "question": "Question?",
+      "options": ["A", "B", "C", "D"],
       "correct_option_id": 0,
-      "explanation": "Short factual explanation",
+      "explanation": "Explanation",
+      "supporting_fact": "Fact supported by the source",
       "source_index": 0
     }}
   ]
 }}
 
-Include all eight sections, even if some have no items.
+Return all eight sections.
 
 SOURCE ARTICLES:
 {json.dumps(source_material, ensure_ascii=False)}
@@ -456,41 +456,108 @@ SOURCE ARTICLES:
 
     result = generate_ai_json(prompt)
 
-    # Attach source URLs from our own RSS collection.
+    # Map model-provided indexes to URLs from the collected feed.
     for section in result.get("sections", []):
+        if not isinstance(section, dict):
+            continue
+
         for item in section.get("items", []):
+            if not isinstance(item, dict):
+                continue
+
             try:
                 index = int(item["source_index"])
+                article = articles[index]
 
-                if 0 <= index < len(articles):
-                    item["url"] = articles[index]["url"]
-                    item["source"] = articles[index]["source"]
-                else:
-                    item["url"] = ""
-                    item["source"] = ""
-            except (KeyError, TypeError, ValueError):
+                item["url"] = article["url"]
+                item["source"] = article["source"]
+                item["image_url"] = article.get("image_url", "")
+                item["source_title"] = article["title"]
+
+            except (KeyError, TypeError, ValueError, IndexError):
                 item["url"] = ""
                 item["source"] = ""
+                item["image_url"] = ""
+                item["source_title"] = ""
 
     for question in result.get("quiz", []):
+        if not isinstance(question, dict):
+            continue
+
         try:
             index = int(question["source_index"])
+            article = articles[index]
 
-            if 0 <= index < len(articles):
-                question["url"] = articles[index]["url"]
-            else:
-                question["url"] = ""
-        except (KeyError, TypeError, ValueError):
+            question["url"] = article["url"]
+            question["source_title"] = article["title"]
+            question["supporting_source_text"] = (
+                article["title"] + " " + article["summary"]
+            )
+
+        except (KeyError, TypeError, ValueError, IndexError):
             question["url"] = ""
+            question["source_title"] = ""
+            question["supporting_source_text"] = ""
 
     return result
-    # =========================================================
-# VALIDATE AI OUTPUT
-# =========================================================
+    # ============================================================
+# LAYER 2/3 — VALIDATION, IMAGES, QUIZ, AND RTF GENERATION
+# ============================================================
+
+import io
+import base64
+import zipfile
+from pathlib import Path
+
+from PIL import Image
+
+
+# ------------------------------------------------------------
+# 1. TEXT AND DATA VALIDATION
+# ------------------------------------------------------------
+
+def normalise_text(value):
+    """Convert text to a safe, comparable string."""
+    if value is None:
+        return ""
+
+    if not isinstance(value, str):
+        value = str(value)
+
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def valid_http_url(value):
+    """Accept only ordinary HTTP/HTTPS URLs."""
+    if not isinstance(value, str):
+        return ""
+
+    value = value.strip()
+
+    try:
+        parsed = urlparse(value)
+
+        if parsed.scheme not in ("http", "https"):
+            return ""
+
+        if not parsed.netloc:
+            return ""
+
+        return value
+
+    except Exception:
+        return ""
+
 
 def validate_bulletin(data):
+    """
+    Validate the generated bulletin against the collected source articles.
+    Keep only stories and quiz questions that have source references.
+    """
+
     if not isinstance(data, dict):
-        raise ValueError("AI output must be a JSON object.")
+        raise ValueError("The AI response is not a JSON object.")
 
     raw_sections = data.get("sections", [])
     raw_quiz = data.get("quiz", [])
@@ -501,703 +568,1451 @@ def validate_bulletin(data):
     if not isinstance(raw_quiz, list):
         raw_quiz = []
 
-    valid_sections = []
-    seen_urls = set()
-    seen_headlines = set()
+    validated_sections = []
 
     for section_name in SECTIONS:
-        matching = next(
-            (
-                section for section in raw_sections
-                if isinstance(section, dict)
-                and section.get("name") == section_name
-            ),
-            {},
-        )
+        raw_section = None
 
-        valid_items = []
-
-        for item in matching.get("items", []):
-            if not isinstance(item, dict):
+        for candidate in raw_sections:
+            if not isinstance(candidate, dict):
                 continue
 
-            headline = clean_text(item.get("headline", ""))
-            summary = clean_text(
-                item.get("what_happened", "")
-            )
-            url = item.get("url", "")
+            if normalise_text(candidate.get("name")).lower() == section_name.lower():
+                raw_section = candidate
+                break
 
-            if not headline or not summary:
-                continue
+        stories = []
 
-            if not url.startswith(("https://", "http://")):
-                continue
+        if raw_section:
+            raw_stories = raw_section.get("stories", [])
 
-            normalized = headline.lower()
+            if not isinstance(raw_stories, list):
+                raw_stories = []
 
-            if normalized in seen_headlines or url in seen_urls:
-                continue
+            for story in raw_stories:
+                if not isinstance(story, dict):
+                    continue
 
-            points = item.get("exam_points", [])
+                headline = normalise_text(story.get("headline"))
+                summary = normalise_text(story.get("summary"))
+                points = story.get("exam_points", [])
 
-            if not isinstance(points, list):
-                points = []
+                if not headline or not summary:
+                    continue
 
-            points = [
-                clean_text(str(point))
-                for point in points
-                if clean_text(str(point))
-            ][:4]
+                if not isinstance(points, list):
+                    points = []
 
-            item["headline"] = headline
-            item["what_happened"] = summary
-            item["exam_points"] = points
-            item["url"] = url
-            item["source"] = clean_text(
-                item.get("source", "")
-            )
+                points = [
+                    normalise_text(point)
+                    for point in points
+                    if normalise_text(point)
+                ][:6]
 
-            valid_items.append(item)
-            seen_headlines.add(normalized)
-            seen_urls.add(url)
+                source_url = valid_http_url(story.get("url"))
 
-        valid_sections.append({
+                if not source_url:
+                    continue
+
+                story["headline"] = headline
+                story["summary"] = summary
+                story["exam_points"] = points
+                story["url"] = source_url
+                story["source"] = normalise_text(
+                    story.get("source", "Original source")
+                )
+                story["image_url"] = valid_http_url(
+                    story.get("image_url", "")
+                )
+
+                stories.append(story)
+
+        validated_sections.append({
             "name": section_name,
-            "items": valid_items,
+            "stories": stories
         })
 
-    valid_quiz = []
-    seen_questions = set()
+    validated_quiz = []
 
     for question in raw_quiz:
         if not isinstance(question, dict):
             continue
 
-        text = clean_text(question.get("question", ""))
-        options = question.get("options", [])
-        explanation = clean_text(
-            question.get("explanation", "")
+        text_question = normalise_text(question.get("question"))
+        options = question.get("options")
+        explanation = normalise_text(question.get("explanation"))
+        supporting_fact = normalise_text(
+            question.get("supporting_fact")
         )
+        source_url = valid_http_url(question.get("url"))
 
-        if not text or not isinstance(options, list):
+        if not text_question or not explanation or not source_url:
             continue
 
-        options = [
-            clean_text(str(option))
-            for option in options
-        ]
-
-        if len(options) != 4 or any(not option for option in options):
+        if not isinstance(options, list) or len(options) != 4:
             continue
 
-        if len({option.lower() for option in options}) != 4:
+        options = [normalise_text(option) for option in options]
+
+        if any(not option for option in options):
             continue
 
-        try:
-            correct = int(question["correct_option_id"])
-        except (KeyError, TypeError, ValueError):
+        if len(set(option.lower() for option in options)) != 4:
             continue
 
-        if correct not in range(4):
+        correct_id = question.get("correct_option_id")
+
+        if not isinstance(correct_id, int):
             continue
 
-        url = question.get("url", "")
-
-        if not url.startswith(("https://", "http://")):
+        if correct_id < 0 or correct_id > 3:
             continue
 
-        if text.lower() in seen_questions:
-            continue
-
-        question["question"] = text
+        question["question"] = text_question
         question["options"] = options
-        question["correct_option_id"] = correct
-        question["explanation"] = explanation[:180]
-        question["url"] = url
-
-        valid_quiz.append(question)
-        seen_questions.add(text.lower())
-
-    data["sections"] = valid_sections
-    data["quiz"] = valid_quiz
-
-    return data
-
-
-# =========================================================
-# TELEGRAM API
-# =========================================================
-
-def telegram_api(method, payload=None, files=None):
-    url = (
-        f"https://api.telegram.org/"
-        f"bot{TELEGRAM_TOKEN}/{method}"
-    )
-
-    response = requests.post(
-        url,
-        data=payload,
-        files=files,
-        timeout=60,
-    )
-
-    response.raise_for_status()
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(
-            f"Telegram {method} failed: "
-            f"{result.get('description', 'Unknown error')}"
+        question["correct_option_id"] = correct_id
+        question["explanation"] = explanation
+        question["supporting_fact"] = supporting_fact
+        question["url"] = source_url
+        question["source_title"] = normalise_text(
+            question.get("source_title", "Original source")
+        )
+        question["supporting_source_text"] = normalise_text(
+            question.get("supporting_source_text", "")
         )
 
-    return result["result"]
+        validated_quiz.append(question)
+
+    return {
+        "sections": validated_sections,
+        "quiz": validated_quiz
+    }
 
 
-def split_message(text, limit=MAX_TELEGRAM_LENGTH):
-    chunks = []
-    current = ""
+# ------------------------------------------------------------
+# 2. SHUFFLE OPTIONS SAFELY
+# ------------------------------------------------------------
 
-    for line in text.split("\n"):
-        candidate = current + ("\n" if current else "") + line
+def shuffle_quiz_options(question):
+    """
+    Shuffle answer options and recalculate the correct answer index.
+    """
 
-        if len(candidate) > limit and current:
-            chunks.append(current)
-            current = line
+    original_options = list(question["options"])
+    original_correct = question["correct_option_id"]
+
+    indexed_options = list(enumerate(original_options))
+    random.SystemRandom().shuffle(indexed_options)
+
+    shuffled_options = []
+    new_correct_id = None
+
+    for new_index, (old_index, option) in enumerate(indexed_options):
+        shuffled_options.append(option)
+
+        if old_index == original_correct:
+            new_correct_id = new_index
+
+    question["options"] = shuffled_options
+    question["correct_option_id"] = new_correct_id
+
+    return question
+
+
+# ------------------------------------------------------------
+# 3. IMAGE DOWNLOAD AND CONVERSION
+# ------------------------------------------------------------
+
+IMAGE_DIRECTORY = Path(tempfile.gettempdir()) / "ph_current_affairs_images"
+IMAGE_DIRECTORY.mkdir(parents=True, exist_ok=True)
+
+
+def download_image(image_url, timeout=20):
+    """
+    Download an accessible image URL.
+    Return image bytes, or None if the image cannot be downloaded.
+    """
+
+    image_url = valid_http_url(image_url)
+
+    if not image_url:
+        return None
+
+    try:
+        response = SESSION.get(
+            image_url,
+            timeout=timeout,
+            headers={
+                "User-Agent": "DailyCurrentAffairsBot/1.0"
+            }
+        )
+
+        response.raise_for_status()
+
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        if not content_type.startswith("image/"):
+            return None
+
+        image_bytes = response.content
+
+        # Avoid downloading excessively large files.
+        if len(image_bytes) > 12 * 1024 * 1024:
+            return None
+
+        # Verify that the response is a readable image.
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image.verify()
+
+        return image_bytes
+
+    except Exception as exc:
+        logging.warning("Image download skipped: %s", exc)
+        return None
+
+
+def prepare_image(image_bytes, output_name):
+    """
+    Resize and compress an image for embedding inside the RTF file.
+    Returns the local JPEG path and image dimensions.
+    """
+
+    if not image_bytes:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image = image.convert("RGB")
+            image.thumbnail((900, 600))
+
+            output_path = IMAGE_DIRECTORY / (
+                hashlib.sha256(
+                    output_name.encode("utf-8")
+                ).hexdigest()[:20] + ".jpg"
+            )
+
+            image.save(
+                output_path,
+                format="JPEG",
+                quality=68,
+                optimize=True
+            )
+
+            with Image.open(output_path) as saved:
+                width, height = saved.size
+
+            return {
+                "path": str(output_path),
+                "width": width,
+                "height": height
+            }
+
+    except Exception as exc:
+        logging.warning("Image preparation skipped: %s", exc)
+        return None
+
+
+# ------------------------------------------------------------
+# 4. OPTIONAL AI-GENERATED ILLUSTRATIONS
+# ------------------------------------------------------------
+
+def generate_ai_illustration(headline, summary):
+    """
+    Generate an optional editorial illustration through a configured
+    image-generation API compatible with the expected request format.
+
+    IMAGE_API_URL must be the complete image-generation endpoint.
+    If image generation is not configured or fails, return None.
+    """
+
+    if not IMAGE_API_URL or not IMAGE_API_KEY or not IMAGE_MODEL:
+        return None
+
+    prompt = (
+        "Create a professional editorial illustration for an Indian "
+        "competitive-exam current-affairs bulletin. "
+        "Use a clean, informative, modern visual style. "
+        "No text, no letters, no watermarks, no logos, no invented "
+        "real-person likenesses. This must be an illustration, not a "
+        "fake news photograph.\n\n"
+        f"Headline: {headline}\n"
+        f"Context: {summary[:700]}"
+    )
+
+    try:
+        response = SESSION.post(
+            IMAGE_API_URL,
+            headers={
+                "Authorization": f"Bearer {IMAGE_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": IMAGE_MODEL,
+                "prompt": prompt,
+                "n": 1,
+                "size": "1024x1024",
+                "response_format": "b64_json"
+            },
+            timeout=120
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+        image_data = result.get("data", [])
+
+        if not image_data:
+            return None
+
+        first_image = image_data[0]
+
+        if first_image.get("b64_json"):
+            image_bytes = base64.b64decode(
+                first_image["b64_json"]
+            )
+
+        elif first_image.get("url"):
+            image_bytes = download_image(first_image["url"])
+
         else:
-            current = candidate
+            return None
 
-    if current:
-        chunks.append(current)
+        if not image_bytes:
+            return None
 
-    return chunks
-
-
-# =========================================================
-# TELEGRAM CURRENT-AFFAIRS BULLETIN
-# =========================================================
-
-def build_telegram_messages(data):
-    messages = [
-        f"<b>🪷 DAILY CURRENT AFFAIRS BY PH</b>\n"
-        f"<b>📅 {html.escape(TODAY)}</b>\n"
-        f"<i>SBI PO • IBPS PO • Banking Exams</i>\n"
-    ]
-
-    total = 0
-
-    for section in data["sections"]:
-        items = section["items"]
-
-        messages.append(
-            f"\n<b>━━━━━━━━━━━━━━━━━━</b>\n"
-            f"<b>📌 {html.escape(section['name'])}</b>\n"
+        return prepare_image(
+            image_bytes,
+            f"ai_{headline}"
         )
 
-        if not items:
-            messages.append(
-                "<i>No suitable verified story collected.</i>\n"
-            )
-            continue
-
-        for item in items:
-            total += 1
-
-            block = (
-                f"\n<b>{total}. "
-                f"{html.escape(item['headline'])}</b>\n"
-                f"{html.escape(item['what_happened'])}\n"
-            )
-
-            if item["exam_points"]:
-                block += "<b>🎯 EXAM POINTS</b>\n"
-
-                for point in item["exam_points"]:
-                    block += (
-                        f"• {html.escape(point)}\n"
-                    )
-
-            block += (
-                f'🔗 <a href="{html.escape(item["url"], quote=True)}">'
-                f"Original source</a>\n"
-            )
-
-            messages.append(block)
-
-    messages.append(
-        f"\n<b>📰 Total stories: {total}</b>\n"
-        f"<i>{FOOTER}</i>"
-    )
-
-    full_text = "".join(messages)
-
-    return split_message(full_text)
-
-
-def send_bulletin(data):
-    for message in build_telegram_messages(data):
-        telegram_api(
-            "sendMessage",
-            {
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": "true",
-            },
+    except Exception as exc:
+        logging.warning(
+            "AI illustration unavailable for '%s': %s",
+            headline[:80],
+            exc
         )
+        return None
 
 
-# =========================================================
-# TELEGRAM QUIZ POLLS
-# =========================================================
+def attach_images(bulletin):
+    """
+    Add available source images to stories.
+    If no usable source image exists, optionally generate an illustration.
+    Image failures never stop bulletin creation.
 
-def send_quiz_polls(data):
-    quiz = data.get("quiz", [])
+    Limit image processing to MAX_IMAGES_PER_BULLETIN stories.
+    """
 
-    if not quiz:
-        telegram_api(
-            "sendMessage",
-            {
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": (
-                    "🪷 <b>Daily Current Affairs Quiz</b>\n\n"
-                    "No valid quiz questions could be generated "
-                    "from today's collected news.\n\n"
-                    f"<i>{FOOTER}</i>"
-                ),
-                "parse_mode": "HTML",
-            },
-        )
-        return
+    image_count = 0
 
-    telegram_api(
-        "sendMessage",
-        {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": (
-                f"🧠 <b>DAILY CURRENT AFFAIRS QUIZ</b>\n"
-                f"📅 {html.escape(TODAY)}\n\n"
-                f"Answer the following questions for "
-                f"SBI PO / IBPS PO preparation.\n"
-                f"Questions: {len(quiz)}\n\n"
-                f"<i>{FOOTER}</i>"
-            ),
-            "parse_mode": "HTML",
-        },
-    )
+    for section in bulletin.get("sections", []):
+        for story in section.get("stories", []):
+            story["local_image"] = None
 
-    for number, question in enumerate(quiz, start=1):
-        options = question["options"]
+            if image_count >= MAX_IMAGES_PER_BULLETIN:
+                continue
 
-        explanation = question.get("explanation", "")
-        source_url = question.get("url", "")
+            image_url = valid_http_url(story.get("image_url", ""))
 
-        if source_url:
-            explanation += f"\n\nSource: {source_url}"
+            image_bytes = download_image(image_url) if image_url else None
 
-        payload = {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "question": (
-                f"Q{number}. {question['question']}"
-            )[:300],
-            "options": json.dumps(
-                [
-                    {"text": option[:100]}
-                    for option in options
-                ],
-                ensure_ascii=False,
-            ),
-            "type": "quiz",
-            "correct_option_id": question[
-                "correct_option_id"
-            ],
-            "is_anonymous": "true",
-            "explanation": explanation[:200],
-        }
-
-        telegram_api("sendPoll", payload)
-
-
-# =========================================================
-# PDF DOCUMENT
-# =========================================================
-
-def pdf_safe(value):
-    value = str(value or "")
-    value = re.sub(
-        r"[\U00010000-\U0010ffff]",
-        "",
-        value,
-    )
-    return html.escape(value).replace("\n", "<br/>")
-
-
-def create_pdf(data, filepath):
-    document = SimpleDocTemplate(
-        filepath,
-        pagesize=A4,
-        rightMargin=17 * mm,
-        leftMargin=17 * mm,
-        topMargin=17 * mm,
-        bottomMargin=18 * mm,
-        title=f"Daily Current Affairs By Ph - {TODAY}",
-        author="Ph",
-    )
-
-    styles = getSampleStyleSheet()
-
-    styles.add(ParagraphStyle(
-        name="BulletinTitle",
-        parent=styles["Title"],
-        fontName="Helvetica-Bold",
-        fontSize=20,
-        leading=25,
-        alignment=TA_CENTER,
-        textColor=colors.HexColor("#17365D"),
-        spaceAfter=8,
-    ))
-
-    styles.add(ParagraphStyle(
-        name="SectionHeading",
-        parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
-        fontSize=12,
-        leading=16,
-        textColor=colors.white,
-        backColor=colors.HexColor("#17365D"),
-        borderPadding=7,
-        spaceBefore=12,
-        spaceAfter=8,
-    ))
-
-    styles.add(ParagraphStyle(
-        name="StoryTitle",
-        parent=styles["Heading3"],
-        fontSize=10,
-        leading=13,
-        textColor=colors.HexColor("#17365D"),
-        spaceBefore=8,
-        spaceAfter=4,
-    ))
-
-    styles.add(ParagraphStyle(
-        name="StoryBody",
-        parent=styles["BodyText"],
-        fontSize=9,
-        leading=13,
-        spaceAfter=4,
-    ))
-
-    story = [
-        Paragraph("DAILY CURRENT AFFAIRS BY PH", styles["BulletinTitle"]),
-        Paragraph(
-            f"<b>{pdf_safe(TODAY)}</b><br/>"
-            "SBI PO | IBPS PO | Banking Exams",
-            styles["BodyText"],
-        ),
-        Spacer(1, 12),
-    ]
-
-    total = 0
-
-    for section in data["sections"]:
-        story.append(
-            Paragraph(
-                pdf_safe(section["name"]),
-                styles["SectionHeading"],
-            )
-        )
-
-        if not section["items"]:
-            story.append(
-                Paragraph(
-                    "No suitable verified story collected.",
-                    styles["StoryBody"],
-                )
-            )
-            continue
-
-        for item in section["items"]:
-            total += 1
-
-            elements = [
-                Paragraph(
-                    f"{total}. {pdf_safe(item['headline'])}",
-                    styles["StoryTitle"],
-                ),
-                Paragraph(
-                    pdf_safe(item["what_happened"]),
-                    styles["StoryBody"],
-                ),
-                Paragraph(
-                    "<b>EXAM POINTS</b>",
-                    styles["StoryBody"],
-                ),
-            ]
-
-            for point in item["exam_points"]:
-                elements.append(
-                    Paragraph(
-                        f"- {pdf_safe(point)}",
-                        styles["StoryBody"],
-                    )
+            if image_bytes:
+                image_info = prepare_image(
+                    image_bytes,
+                    f"source_{story.get('headline', '')}"
                 )
 
-            url = html.escape(item["url"], quote=True)
+                if image_info:
+                    story["local_image"] = image_info
+                    image_count += 1
+                    continue
 
-            elements.append(
-                Paragraph(
-                    f'<link href="{url}" color="#0563C1">'
-                    "Open original source</link>",
-                    styles["StoryBody"],
-                )
+            # Use an AI illustration only when configured.
+            image_info = generate_ai_illustration(
+                story.get("headline", ""),
+                story.get("summary", "")
             )
 
-            elements.append(Spacer(1, 5))
-            story.append(KeepTogether(elements))
+            if image_info:
+                story["local_image"] = image_info
+                image_count += 1
 
-    story.append(Spacer(1, 12))
-    story.append(
-        Paragraph(
-            f"<b>Total stories: {total}</b><br/>"
-            "Created by Ph",
-            styles["StoryBody"],
-        )
-    )
-
-    def footer(canvas, doc):
-        canvas.saveState()
-        canvas.setFont("Helvetica", 8)
-        canvas.setFillColor(colors.HexColor("#666666"))
-        canvas.drawCentredString(
-            A4[0] / 2,
-            9 * mm,
-            f"Created by Ph | Page {doc.page}",
-        )
-        canvas.restoreState()
-
-    document.build(
-        story,
-        onFirstPage=footer,
-        onLaterPages=footer,
-    )
+    return bulletin
 
 
-# =========================================================
-# RTF DOCUMENT
-# =========================================================
+# ------------------------------------------------------------
+# 5. RTF TEXT FORMATTING
+# ------------------------------------------------------------
 
 def rtf_escape(value):
+    """Escape plain text for use inside an RTF document."""
+
+    value = str(value or "")
     output = []
 
-    for char in str(value or ""):
-        code = ord(char)
+    for character in value:
+        code = ord(character)
 
-        if char == "\\":
+        if character == "\\":
             output.append("\\\\")
-        elif char == "{":
+        elif character == "{":
             output.append("\\{")
-        elif char == "}":
+        elif character == "}":
             output.append("\\}")
-        elif char == "\n":
+        elif character == "\n":
             output.append("\\line ")
-        elif 32 <= code <= 126:
-            output.append(char)
-        elif code <= 0xFFFF:
-            signed = code if code < 32768 else code - 65536
-            output.append(f"\\u{signed}?")
+        elif character == "\r":
+            continue
+        elif code < 128:
+            output.append(character)
+        elif code <= 65535:
+            signed_code = code if code < 32768 else code - 65536
+            output.append(f"\\u{signed_code}?")
         else:
-            value32 = code - 0x10000
-            high = 0xD800 + (value32 >> 10)
-            low = 0xDC00 + (value32 & 0x3FF)
+            # Represent characters outside the BMP using UTF-16 units.
+            encoded = character.encode("utf-16-le")
 
-            for unit in (high, low):
-                signed = unit if unit < 32768 else unit - 65536
-                output.append(f"\\u{signed}?")
+            for index in range(0, len(encoded), 2):
+                unit = int.from_bytes(
+                    encoded[index:index + 2],
+                    byteorder="little"
+                )
+
+                signed_unit = unit if unit < 32768 else unit - 65536
+                output.append(f"\\u{signed_unit}?")
 
     return "".join(output)
 
 
-def create_rtf(data, filepath):
-    parts = [
-        r"{\rtf1\ansi\deff0",
-        r"{\fonttbl{\f0 Arial;}}",
-        r"{\colortbl;\red23\green54\blue93;"
-        r"\red0\green90\blue160;}",
-        r"\f0\fs22 ",
-        r"\qc\b\cf1\fs36 DAILY CURRENT AFFAIRS BY PH\b0\par ",
-        r"\fs24 " + rtf_escape(TODAY) + r"\par ",
-        r"SBI PO | IBPS PO | Banking Exams\par\par ",
-        r"\ql ",
-    ]
+def rtf_hyperlink(label, url):
+    """Create a clickable hyperlink in RTF."""
 
-    total = 0
+    url = valid_http_url(url)
 
-    for section in data["sections"]:
-        parts.append(
-            r"\par\cf1\b\fs28 "
-            + rtf_escape(section["name"])
-            + r"\b0\cf0\fs22\par "
+    if not url:
+        return rtf_escape(label)
+
+    escaped_label = rtf_escape(label)
+    escaped_url = rtf_escape(url)
+
+    return (
+        "{\\field{\\*\\fldinst{HYPERLINK \""
+        + escaped_url
+        + "\"}}{\\fldrslt{\\ul\\cf4 "
+        + escaped_label
+        + "}}}"
+    )
+
+
+def rtf_image(image_info):
+    """Embed a prepared JPEG image inside an RTF document."""
+
+    if not image_info:
+        return ""
+
+    try:
+        image_path = Path(image_info["path"])
+
+        if not image_path.exists():
+            return ""
+
+        with Image.open(image_path) as image:
+            width, height = image.size
+
+        image_hex = image_path.read_bytes().hex()
+
+        # RTF image dimensions are specified in twips.
+        target_width = 9000
+        target_height = int(target_width * height / max(width, 1))
+
+        if target_height > 6500:
+            target_height = 6500
+            target_width = int(target_height * width / max(height, 1))
+
+        return (
+            "{\\pict\\jpegblip"
+            f"\\picw{width}\\pich{height}"
+            f"\\picwgoal{target_width}\\pichgoal{target_height}\n"
+            + image_hex
+            + "}\n"
         )
 
-        if not section["items"]:
+    except Exception as exc:
+        logging.warning("RTF image embedding skipped: %s", exc)
+        return ""
+
+
+# ------------------------------------------------------------
+# 6. COLOURFUL RTF DOCUMENT
+# ------------------------------------------------------------
+
+def build_rtf(bulletin):
+    """
+    Build a colourful RTF current-affairs document.
+    This function creates RTF only. It does not generate a PDF.
+    """
+
+    parts = []
+
+    parts.append(
+        r"{\rtf1\ansi\deff0"
+        r"{\fonttbl{\f0\fswiss Arial;}}"
+        r"{\colortbl;"
+        r"\red27\green49\blue92;"
+        r"\red0\green120\blue105;"
+        r"\red70\green70\blue70;"
+        r"\red0\green90\blue190;"
+        r"\red190\green70\blue20;"
+        r"\red110\green70\blue150;"
+        r"\red245\green247\blue250;"
+        r"}"
+        r"\viewkind4\uc1\paperw11906\paperh16838"
+        r"\margl850\margr850\margt850\margb850 "
+    )
+
+    # Main title
+    parts.append(
+        r"\pard\qc\sb240\sa120"
+        r"\cf1\b\fs34 Daily Current Affairs\par "
+    )
+
+    parts.append(
+        r"\pard\qc\sa100"
+        r"\cf2\b\fs23 SBI PO | IBPS PO Mains\par "
+    )
+
+    parts.append(
+        r"\pard\qc\sa220"
+        r"\cf3\fs18 "
+        + rtf_escape(CURRENT_DATE)
+        + r"\par "
+    )
+
+    parts.append(
+        r"\pard\qc\sa240"
+        r"\cf5\b\fs18 Created by Ph\par "
+    )
+
+    parts.append(
+        r"\pard\brdrb\brdrs\brdrw15\brdrcf2\sa240\par "
+    )
+
+    total_stories = 0
+
+    for section in bulletin.get("sections", []):
+        section_name = normalise_text(section.get("name"))
+        stories = section.get("stories", [])
+
+        parts.append(
+            r"\pard\sb260\sa140"
+            r"\cf1\b\fs25 "
+            + rtf_escape(section_name)
+            + r"\par "
+        )
+
+        if not stories:
             parts.append(
-                r"No suitable verified story collected.\par "
+                r"\pard\sa100\cf3\fs19 "
+                r"No sufficiently source-supported stories available."
+                r"\par "
             )
             continue
 
-        for item in section["items"]:
-            total += 1
+        for story in stories:
+            total_stories += 1
+
+            headline = normalise_text(story.get("headline"))
+            summary = normalise_text(story.get("summary"))
+            source = normalise_text(story.get("source"))
+            source_url = valid_http_url(story.get("url"))
 
             parts.append(
-                r"\par\b "
-                + rtf_escape(
-                    f"{total}. {item['headline']}"
-                )
-                + r"\b0\par "
-            )
-
-            parts.append(
-                rtf_escape(item["what_happened"])
+                r"\pard\sb180\sa70"
+                r"\cf2\b\fs22 "
+                + rtf_escape(headline)
                 + r"\par "
             )
 
-            parts.append(r"\b EXAM POINTS\b0\par ")
+            parts.append(
+                r"\pard\sa100"
+                r"\cf3\fs20 "
+                + rtf_escape(summary)
+                + r"\par "
+            )
 
-            for point in item["exam_points"]:
+            image_block = rtf_image(story.get("local_image"))
+
+            if image_block:
                 parts.append(
-                    r"- " + rtf_escape(point) + r"\par "
+                    r"\pard\qc\sa100 "
+                    + image_block
+                    + r"\pard\sa100 "
                 )
 
-            url = item["url"].replace("}", "%7D").replace("{", "%7B")
+            exam_points = story.get("exam_points", [])
+
+            if exam_points:
+                parts.append(
+                    r"\pard\sa70"
+                    r"\cf5\b\fs19 Exam Points\par "
+                )
+
+                for point in exam_points:
+                    parts.append(
+                        r"\pard\li300\fi-180\sa50"
+                        r"\cf3\fs19 \bullet\tab "
+                        + rtf_escape(point)
+                        + r"\par "
+                    )
+
+            if source_url:
+                parts.append(
+                    r"\pard\sa100"
+                    r"\cf3\fs17 Source: "
+                    + rtf_escape(source)
+                    + r" | "
+                    + rtf_hyperlink("Read original article", source_url)
+                    + r"\par "
+                )
 
             parts.append(
-                r'{\field{\*\fldinst HYPERLINK "'
-                + url
-                + r'"}{\fldrslt\cf2\ul Open original source\ulnone\cf0}}'
-                + r"\par "
+                r"\pard\brdrb\brdrs\brdrw5\brdrcf7"
+                r"\sa100\par "
             )
-            
 
+    # Summary footer
     parts.append(
-        r"\par\b Total stories: "
-        + str(total)
-        + r"\b0\par\par Created by Ph\par}"
+        r"\pard\qc\sb240\sa100"
+        r"\cf1\b\fs20 Bulletin Summary\par "
     )
 
-    with open(filepath, "w", encoding="ascii") as file:
-        file.write("".join(parts))
-    # =========================================================
-# SEND PDF AND RTF TO TELEGRAM
-# =========================================================
+    parts.append(
+        r"\pard\qc\sa80"
+        r"\cf3\fs18 Total stories included: "
+        + str(total_stories)
+        + r"\par "
+    )
 
-def send_document(filepath, caption):
-    filename = os.path.basename(filepath)
+    parts.append(
+        r"\pard\qc\sa100"
+        r"\cf2\b\fs18 Created by Ph | Daily Exam Preparation\par "
+    )
 
-    with open(filepath, "rb") as document:
-        telegram_api(
+    parts.append("}")
+
+    return "".join(parts)
+
+
+def save_rtf(bulletin):
+    """Save the RTF document and return its path."""
+
+    rtf_content = build_rtf(bulletin)
+
+    filename = f"Daily_Current_Affairs_{CURRENT_DATE}.rtf"
+
+    output_path = Path(tempfile.gettempdir()) / filename
+
+    output_path.write_bytes(
+        rtf_content.encode("ascii", errors="strict")
+    )
+
+    logging.info("RTF saved: %s", output_path)
+
+    return str(output_path)
+
+
+# ============================================================
+# END OF LAYER 2/3
+# ============================================================
+# ============================================================
+# LAYER 3/3 — TELEGRAM DELIVERY AND ADMIN-APPROVED QUIZZES
+# ============================================================
+
+import json
+import time
+import hashlib
+import logging
+from pathlib import Path
+
+
+# ------------------------------------------------------------
+# 1. TELEGRAM API
+# ------------------------------------------------------------
+
+TELEGRAM_API = "https://api.telegram.org"
+
+
+def telegram_api(method, payload=None, files=None, timeout=40):
+    """Call the Telegram Bot API."""
+
+    if not BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
+
+    endpoint = f"{TELEGRAM_API}/bot{BOT_TOKEN}/{method}"
+
+    try:
+        response = SESSION.post(
+            endpoint,
+            data=payload,
+            files=files,
+            timeout=timeout
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+        if not result.get("ok"):
+            raise RuntimeError(
+                f"Telegram API error: {result.get('description', 'Unknown error')}"
+            )
+
+        return result.get("result")
+
+    except Exception as exc:
+        logging.error("Telegram method %s failed: %s", method, exc)
+        raise
+
+
+def send_message(chat_id, text, reply_markup=None):
+    """Send a Telegram HTML message."""
+
+    payload = {
+        "chat_id": str(chat_id),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": "true"
+    }
+
+    if reply_markup is not None:
+        payload["reply_markup"] = json.dumps(
+            reply_markup,
+            ensure_ascii=False
+        )
+
+    return telegram_api("sendMessage", payload=payload)
+
+
+def send_document(chat_id, document_path, caption):
+    """Send the RTF document to Telegram."""
+
+    document_path = Path(document_path)
+
+    if not document_path.exists():
+        raise FileNotFoundError(
+            f"RTF document not found: {document_path}"
+        )
+
+    with document_path.open("rb") as document_file:
+        return telegram_api(
             "sendDocument",
             payload={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "caption": caption[:900],
+                "chat_id": str(chat_id),
+                "caption": caption
             },
             files={
                 "document": (
-                    filename,
-                    document,
+                    document_path.name,
+                    document_file,
+                    "application/rtf"
                 )
             },
+            timeout=120
         )
 
 
-# =========================================================
-# MAIN WORKFLOW
-# =========================================================
+# ------------------------------------------------------------
+# 2. SEND THE DAILY BULLETIN
+# ------------------------------------------------------------
 
-def main():
-    if not TELEGRAM_TOKEN:
-        raise RuntimeError(
-            "Missing TELEGRAM_BOT_TOKEN GitHub secret."
-        )
+def format_story_message(section_name, story, index):
+    """Format one news story as a Telegram HTML message."""
 
-    if not TELEGRAM_CHAT_ID:
-        raise RuntimeError(
-            "Missing TELEGRAM_CHAT_ID GitHub secret."
-        )
-
-    if not OPENROUTER_KEY and not GROQ_KEY:
-        raise RuntimeError(
-            "Configure OPENROUTER_API_KEY or GROQ_API_KEY."
-        )
-
-    logging.info(
-        "Starting %s for %s",
-        BOT_NAME,
-        TODAY,
+    headline = html.escape(
+        normalise_text(story.get("headline"))
     )
 
-    # Step 1: Collect source articles.
+    summary = html.escape(
+        normalise_text(story.get("summary"))
+    )
+
+    source = html.escape(
+        normalise_text(story.get("source", "Original source"))
+    )
+
+    url = valid_http_url(story.get("url"))
+
+    lines = [
+        f"<b>{index}. {headline}</b>",
+        "",
+        summary
+    ]
+
+    points = story.get("exam_points", [])
+
+    if points:
+        lines.extend(["", "<b>🎯 Exam Points</b>"])
+
+        for point in points[:6]:
+            lines.append(
+                "• " + html.escape(normalise_text(point))
+            )
+
+    if url:
+        lines.extend([
+            "",
+            f'🔗 <a href="{html.escape(url, quote=True)}">'
+            f'{source} — Read More</a>'
+        ])
+
+    return "\n".join(lines)
+
+
+def send_daily_bulletin(bulletin):
+    """Send the daily news bulletin to the configured group."""
+
+    if not CHAT_ID:
+        raise RuntimeError("TELEGRAM_CHAT_ID is missing.")
+
+    intro = (
+        "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b>\n"
+        f"📅 {html.escape(str(CURRENT_DATE))}\n"
+        "🎯 <b>SBI PO | IBPS PO MAINS</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    send_message(CHAT_ID, intro)
+
+    total = 0
+
+    for section in bulletin.get("sections", []):
+        section_name = normalise_text(section.get("name"))
+        stories = section.get("stories", [])
+
+        send_message(
+            CHAT_ID,
+            "📚 <b>" + html.escape(section_name) + "</b>"
+        )
+
+        if not stories:
+            send_message(
+                CHAT_ID,
+                "ℹ️ No sufficiently source-supported stories "
+                "were available for this section today."
+            )
+            continue
+
+        for index, story in enumerate(stories, start=1):
+            message = format_story_message(
+                section_name,
+                story,
+                index
+            )
+
+            # Telegram message limit is 4096 characters.
+            # Keep a safety margin for formatting.
+            if len(message) > 3800:
+                message = message[:3700] + "\n\n<i>Story shortened.</i>"
+
+            send_message(CHAT_ID, message)
+            total += 1
+
+            # Avoid sending requests too rapidly.
+            time.sleep(0.4)
+
+    footer = (
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🪷 <b>Created by Ph</b>\n"
+        "📖 Read • Revise • Practise"
+    )
+
+    send_message(CHAT_ID, footer)
+
+    logging.info("Published %s news stories.", total)
+
+    return total
+
+
+# ------------------------------------------------------------
+# 3. SEND THE RTF DOCUMENT
+# ------------------------------------------------------------
+
+def publish_rtf(bulletin):
+    """Create and deliver the RTF file."""
+
+    rtf_path = save_rtf(bulletin)
+
+    send_document(
+        CHAT_ID,
+        rtf_path,
+        (
+            f"🪷 Daily Current Affairs By Ph\n"
+            f"📅 {CURRENT_DATE}\n"
+            "🎯 SBI PO | IBPS PO Mains\n"
+            "📝 Editable RTF document"
+        )
+    )
+
+    logging.info("RTF document delivered.")
+
+    return rtf_path
+
+
+# ------------------------------------------------------------
+# 4. PREPARE THE QUIZ FOR ADMIN APPROVAL
+# ------------------------------------------------------------
+
+def prepare_quiz(bulletin):
+    """Validate quiz questions and shuffle options once."""
+
+    prepared = []
+
+    for original in bulletin.get("quiz", []):
+        question = dict(original)
+
+        try:
+            question = shuffle_quiz_options(question)
+        except Exception as exc:
+            logging.warning("Quiz question skipped: %s", exc)
+            continue
+
+        if (
+            not question.get("question")
+            or len(question.get("options", [])) != 4
+            or question.get("correct_option_id") not in range(4)
+            or not valid_http_url(question.get("url"))
+        ):
+            continue
+
+        prepared.append(question)
+
+    return prepared
+
+
+def create_quiz_digest(quiz):
+    """Create a unique identifier for this quiz draft."""
+
+    content = json.dumps(
+        [
+            {
+                "question": item["question"],
+                "options": item["options"],
+                "correct": item["correct_option_id"],
+                "url": item["url"]
+            }
+            for item in quiz
+        ],
+        ensure_ascii=False,
+        sort_keys=True
+    )
+
+    return hashlib.sha256(
+        content.encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def build_quiz_draft(quiz):
+    """Create a compact private quiz preview for the admin."""
+
+    lines = [
+        "🪷 <b>DAILY CURRENT AFFAIRS QUIZ</b>",
+        f"📅 {html.escape(str(CURRENT_DATE))}",
+        "",
+        "Review the questions before publishing.",
+        "The quiz will reach the group only after approval.",
+        "━━━━━━━━━━━━━━━━━━━━"
+    ]
+
+    for index, question in enumerate(quiz, start=1):
+        question_text = html.escape(question["question"])
+
+        lines.append(
+            f"\n<b>Q{index}. {question_text}</b>"
+        )
+
+        for option_index, option in enumerate(
+            question["options"]
+        ):
+            letter = "ABCD"[option_index]
+
+            lines.append(
+                f"{letter}. {html.escape(option)}"
+            )
+
+        explanation = normalise_text(
+            question.get("explanation", "")
+        )
+
+        if explanation:
+            if len(explanation) > 180:
+                explanation = explanation[:177] + "..."
+
+            lines.append(
+                "💡 " + html.escape(explanation)
+            )
+
+        url = valid_http_url(question.get("url"))
+
+        if url:
+            lines.append(
+                f'🔗 <a href="{html.escape(url, quote=True)}">'
+                "Verify source</a>"
+            )
+
+    lines.extend([
+        "",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "⚠️ Approval publishes these questions as Telegram quiz polls."
+    ])
+
+    text = "\n".join(lines)
+
+    # Keep the preview below Telegram's message limit.
+    if len(text) > 3800:
+        text = text[:3650] + (
+            "\n\n<i>Preview shortened. "
+            "Only the included questions will be published.</i>"
+        )
+
+    return text
+
+
+# ------------------------------------------------------------
+# 5. REQUEST ADMIN APPROVAL
+# ------------------------------------------------------------
+
+def request_quiz_approval(quiz, digest):
+    """
+    Send the quiz draft privately and display approval buttons.
+
+    Only the configured admin can approve or reject it.
+    """
+
+    if not ADMIN_ID:
+        logging.warning(
+            "TELEGRAM_ADMIN_ID is missing. "
+            "Quiz polls will not be published."
+        )
+        return None
+
+    if not quiz:
+        logging.warning("No valid quiz questions to submit.")
+        return None
+
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "✅ APPROVE & PUBLISH",
+                    "callback_data": f"approve:{digest}"
+                },
+                {
+                    "text": "❌ REJECT",
+                    "callback_data": f"reject:{digest}"
+                }
+            ]
+        ]
+    }
+
+    draft_text = build_quiz_draft(quiz)
+
+    try:
+        message = send_message(
+            ADMIN_ID,
+            draft_text,
+            reply_markup=keyboard
+        )
+
+        logging.info(
+            "Quiz approval request sent to admin %s.",
+            ADMIN_ID
+        )
+
+        return message
+
+    except Exception as exc:
+        logging.error(
+            "Could not send quiz draft to admin: %s",
+            exc
+        )
+        return None
+
+
+# ------------------------------------------------------------
+# 6. WAIT FOR AN AUTHORIZED APPROVAL
+# ------------------------------------------------------------
+
+def wait_for_quiz_decision(draft_message_id, digest, minutes=30):
+    """
+    Wait up to the specified number of minutes.
+
+    Return:
+        "approved"
+        "rejected"
+        "timeout"
+
+    The callback must come from the configured admin and must
+    refer to the exact approval message and quiz digest.
+    """
+
+    deadline = time.time() + minutes * 60
+    offset = None
+
+    logging.info(
+        "Waiting up to %s minutes for admin approval.",
+        minutes
+    )
+
+    while time.time() < deadline:
+        remaining = int(deadline - time.time())
+
+        if remaining <= 0:
+            break
+
+        payload = {
+            "timeout": min(15, remaining),
+            "allowed_updates": json.dumps(["callback_query"])
+        }
+
+        if offset is not None:
+            payload["offset"] = offset
+
+        try:
+            updates = telegram_api(
+                "getUpdates",
+                payload=payload,
+                timeout=25
+            )
+
+        except Exception as exc:
+            logging.warning(
+                "Approval polling error: %s",
+                exc
+            )
+            time.sleep(3)
+            continue
+
+        if not isinstance(updates, list):
+            continue
+
+        for update in updates:
+            update_id = update.get("update_id")
+
+            if isinstance(update_id, int):
+                offset = update_id + 1
+
+            callback = update.get("callback_query")
+
+            if not isinstance(callback, dict):
+                continue
+
+            callback_id = callback.get("id", "")
+            sender = callback.get("from", {})
+            message = callback.get("message", {})
+
+            sender_id = str(sender.get("id", ""))
+
+            # Reject any callback not sent by the configured admin.
+            if sender_id != str(ADMIN_ID):
+                try:
+                    telegram_api(
+                        "answerCallbackQuery",
+                        payload={
+                            "callback_query_id": callback_id,
+                            "text": "You are not authorized.",
+                            "show_alert": "true"
+                        }
+                    )
+                except Exception:
+                    pass
+
+                continue
+
+            # Only accept the buttons on the correct draft message.
+            if message.get("message_id") != draft_message_id:
+                continue
+
+            chat = message.get("chat", {})
+
+            if str(chat.get("id", "")) != str(ADMIN_ID):
+                continue
+
+            data = callback.get("data", "")
+
+            if data == f"approve:{digest}":
+                decision = "approved"
+                answer_text = "Approved. Publishing quiz polls."
+
+            elif data == f"reject:{digest}":
+                decision = "rejected"
+                answer_text = "Quiz rejected. Nothing will be published."
+
+            else:
+                continue
+
+            try:
+                telegram_api(
+                    "answerCallbackQuery",
+                    payload={
+                        "callback_query_id": callback_id,
+                        "text": answer_text,
+                        "show_alert": "true"
+                    }
+                )
+            except Exception as exc:
+                logging.warning(
+                    "Could not answer callback: %s",
+                    exc
+                )
+
+            # Remove the buttons so the same draft cannot be approved
+            # repeatedly through its original inline keyboard.
+            try:
+                telegram_api(
+                    "editMessageReplyMarkup",
+                    payload={
+                        "chat_id": str(ADMIN_ID),
+                        "message_id": draft_message_id,
+                        "reply_markup": json.dumps(
+                            {"inline_keyboard": []}
+                        )
+                    }
+                )
+            except Exception:
+                pass
+
+            return decision
+
+    logging.warning("Admin approval timed out.")
+    return "timeout"
+
+
+# ------------------------------------------------------------
+# 7. PUBLISH APPROVED QUIZ POLLS
+# ------------------------------------------------------------
+
+def publish_quiz_polls(quiz):
+    """
+    Publish quiz polls only after explicit admin approval.
+    """
+
+    if not quiz:
+        logging.warning("No quiz questions to publish.")
+        return 0
+
+    send_message(
+        CHAT_ID,
+        (
+            "🪷 <b>APPROVED DAILY CURRENT AFFAIRS QUIZ</b>\n"
+            f"📅 {html.escape(str(CURRENT_DATE))}\n"
+            "🎯 SBI PO | IBPS PO Mains"
+        )
+    )
+
+    published = 0
+
+    for index, question in enumerate(quiz, start=1):
+        question_text = normalise_text(question["question"])
+        options = question["options"]
+        correct_id = question["correct_option_id"]
+
+        explanation = normalise_text(
+            question.get("explanation", "")
+        )
+
+        source_url = valid_http_url(question.get("url"))
+
+        # Telegram quiz explanations have a length limit.
+        if source_url:
+            explanation = (
+                explanation[:1000]
+                + "\n\nSource: "
+                + source_url
+            )
+        else:
+            explanation = explanation[:180]
+
+        payload = {
+            "chat_id": str(CHAT_ID),
+            "question": f"Q{index}. {question_text}",
+            "options": json.dumps(
+                options,
+                ensure_ascii=False
+            ),
+            "type": "quiz",
+            "is_anonymous": "true",
+            "correct_option_id": str(correct_id),
+            "explanation": explanation[:195],
+            "allows_multiple_answers": "false"
+        }
+
+        try:
+            telegram_api(
+                "sendPoll",
+                payload=payload
+            )
+
+            published += 1
+            logging.info(
+                "Published quiz poll %s/%s.",
+                index,
+                len(quiz)
+            )
+
+            time.sleep(1.2)
+
+        except Exception as exc:
+            logging.error(
+                "Could not publish quiz poll %s: %s",
+                index,
+                exc
+            )
+
+    send_message(
+        CHAT_ID,
+        (
+            "🪷 <b>Quiz publishing finished.</b>\n"
+            f"Published polls: {published}/{len(quiz)}\n"
+            "Created by Ph"
+        )
+    )
+
+    return published
+
+
+# ------------------------------------------------------------
+# 8. MAIN WORKFLOW
+# ------------------------------------------------------------
+
+def main():
+    """Run the daily current-affairs workflow."""
+
+    logging.info("Starting Daily Current Affairs By Ph.")
+
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "Configure TELEGRAM_BOT_TOKEN in GitHub Actions secrets."
+        )
+
+    if not CHAT_ID:
+        raise RuntimeError(
+            "Configure TELEGRAM_CHAT_ID in GitHub Actions secrets."
+        )
+
+    # Collect source articles.
     articles = collect_news()
 
     if not articles:
         raise RuntimeError(
-            "No RSS news was collected. "
-            "Check feed availability and internet access."
+            "No source articles were collected. "
+            "Check the RSS feeds or network connection."
         )
 
-    # Step 2: Generate news bulletin and quiz.
+    logging.info("Collected %s source articles.", len(articles))
+
+    # Generate the bulletin using the configured text models.
     generated = generate_bulletin(articles)
 
-    # Step 3: Validate the AI output.
+    # Validate generated stories and quiz questions.
     bulletin = validate_bulletin(generated)
 
     story_count = sum(
-        len(section["items"])
-        for section in bulletin["sections"]
+        len(section.get("stories", []))
+        for section in bulletin.get("sections", [])
     )
+
+    if story_count == 0:
+        raise RuntimeError(
+            "No valid source-linked stories survived validation. "
+            "Nothing was published."
+        )
 
     logging.info(
-        "Validated %d stories and %d quiz questions.",
+        "Validated %s stories and %s quiz questions.",
         story_count,
-        len(bulletin["quiz"]),
+        len(bulletin.get("quiz", []))
     )
 
-    # Step 4: Send the main bulletin.
-    send_bulletin(bulletin)
-
-    # Step 5: Send PDF and RTF.
-    with tempfile.TemporaryDirectory() as temp_dir:
-        pdf_path = os.path.join(
-            temp_dir,
-            f"Daily_Banking_Bulletin_{DATE_FILE}.pdf",
+    # Prepare images. Failures are optional and should not stop delivery.
+    try:
+        attach_images(bulletin)
+    except Exception as exc:
+        logging.warning(
+            "Optional image processing failed: %s",
+            exc
         )
 
-        rtf_path = os.path.join(
-            temp_dir,
-            f"Daily_Banking_Bulletin_{DATE_FILE}.rtf",
+    # Deliver the news bulletin.
+    send_daily_bulletin(bulletin)
+
+    # Deliver the RTF document only; no PDF is generated.
+    publish_rtf(bulletin)
+
+    # Shuffle the quiz options before the admin reviews the draft.
+    quiz = prepare_quiz(bulletin)
+
+    if not quiz:
+        logging.warning(
+            "No valid quiz questions. Daily bulletin completed "
+            "without quiz publication."
         )
+        return
 
-        create_pdf(bulletin, pdf_path)
-        create_rtf(bulletin, rtf_path)
-
-        send_document(
-            pdf_path,
-            f"Daily Current Affairs PDF | {TODAY} | Created by Ph",
+    if not ADMIN_ID:
+        logging.warning(
+            "TELEGRAM_ADMIN_ID is not configured. "
+            "Quiz was not published."
         )
+        return
 
-        send_document(
-            rtf_path,
-            f"Editable Current Affairs RTF | {TODAY} | Created by Ph",
+    digest = create_quiz_digest(quiz)
+
+    # Send a private draft with explicit approval controls.
+    approval_message = request_quiz_approval(quiz, digest)
+
+    if not approval_message:
+        logging.warning(
+            "Could not obtain admin approval. "
+            "No quiz polls will be published."
         )
+        return
 
-    # Step 6: Publish quiz questions as Telegram quiz polls.
-    send_quiz_polls(bulletin)
-
-    logging.info(
-        "Completed successfully. Stories=%d, Quiz=%d",
-        story_count,
-        len(bulletin["quiz"]),
+    decision = wait_for_quiz_decision(
+        draft_message_id=approval_message["message_id"],
+        digest=digest,
+        minutes=30
     )
 
+    if decision == "approved":
+        publish_quiz_polls(quiz)
+
+    elif decision == "rejected":
+        logging.info(
+            "Admin rejected the quiz. No polls were published."
+        )
+
+    else:
+        logging.info(
+            "Approval timed out. No polls were published."
+        )
+
+    logging.info("Daily workflow finished.")
+
+
+# ------------------------------------------------------------
+# ENTRY POINT
+# ------------------------------------------------------------
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s"
+    )
+
     main()
+
+# ============================================================
+# END OF LAYER 3/3
+# ============================================================
+            
