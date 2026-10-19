@@ -1,7 +1,10 @@
 import os
 import re
+import json
 import html
 import logging
+import tempfile
+
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
@@ -31,8 +34,8 @@ GROQ_MODEL = os.getenv(
 
 IST = ZoneInfo("Asia/Kolkata")
 
-MAX_NEWS = 8
-MAX_MESSAGE_LENGTH = 3800
+MAX_NEWS = 30
+MAX_SELECTED_NEWS = 8
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,6 +43,7 @@ logging.basicConfig(
 )
 
 SESSION = requests.Session()
+
 SESSION.headers.update({
     "User-Agent": "DailyCurrentAffairsByPh/1.0"
 })
@@ -53,13 +57,16 @@ RSS_FEEDS = {
     "PIB India": (
         "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1"
     ),
+
     "RBI": (
         "https://www.rbi.org.in/pressreleases_rss.aspx"
     ),
+
     "The Hindu - National": (
         "https://www.thehindu.com/news/national/"
         "feeder/default.rss"
     ),
+
     "The Hindu - Business": (
         "https://www.thehindu.com/business/"
         "feeder/default.rss"
@@ -68,78 +75,94 @@ RSS_FEEDS = {
 
 
 # =========================================================
-# 3. TELEGRAM MESSAGE SENDER
+# 3. TELEGRAM UTILITIES
 # =========================================================
 
-def split_message(text, limit=MAX_MESSAGE_LENGTH):
-    """Split messages without breaking individual HTML tags."""
-
-    chunks = []
-    current = ""
-
-    for line in text.splitlines(keepends=True):
-        if len(current) + len(line) > limit:
-            if current.strip():
-                chunks.append(current)
-
-            current = ""
-
-        current += line
-
-    if current.strip():
-        chunks.append(current)
-
-    return chunks
-
-
 def send_telegram(message):
-    """Send HTML-formatted messages to Telegram."""
 
     url = (
         f"https://api.telegram.org/"
         f"bot{BOT_TOKEN}/sendMessage"
     )
 
-    chunks = split_message(message)
+    response = SESSION.post(
+        url,
+        json={
+            "chat_id": CHAT_ID,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+        timeout=30,
+    )
 
-    for chunk in chunks:
-        response = SESSION.post(
-            url,
-            json={
-                "chat_id": CHAT_ID,
-                "text": chunk,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=30,
+    response.raise_for_status()
+
+    data = response.json()
+
+    if not data.get("ok"):
+        raise RuntimeError(
+            "Telegram rejected the message."
         )
 
-        response.raise_for_status()
 
-        data = response.json()
+def send_document(file_path, caption):
 
-        if not data.get("ok"):
-            raise RuntimeError(
-                "Telegram rejected the message."
-            )
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{BOT_TOKEN}/sendDocument"
+    )
+
+    with open(file_path, "rb") as document:
+
+        response = SESSION.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "caption": caption,
+            },
+            files={
+                "document": (
+                    os.path.basename(file_path),
+                    document,
+                    "application/rtf",
+                )
+            },
+            timeout=60,
+        )
+
+    response.raise_for_status()
+
+    if not response.json().get("ok"):
+        raise RuntimeError(
+            "Telegram document delivery failed."
+        )
 
 
 # =========================================================
-# 4. CLEAN NEWS TEXT
+# 4. TEXT CLEANING
 # =========================================================
 
 def clean_text(text):
-    """Remove HTML and normalize whitespace."""
 
     text = html.unescape(text or "")
-    text = re.sub(r"<[^>]*>", " ", text)
-    text = re.sub(r"\s+", " ", text)
+
+    text = re.sub(
+        r"<[^>]*>",
+        " ",
+        text
+    )
+
+    text = re.sub(
+        r"\s+",
+        " ",
+        text
+    )
 
     return text.strip()
 
 
-def get_entry_date(entry):
-    """Return a timezone-aware publication date when available."""
+def get_publication_date(entry):
 
     published = (
         entry.get("published_parsed")
@@ -150,6 +173,7 @@ def get_entry_date(entry):
         return None
 
     try:
+
         return datetime(
             published.tm_year,
             published.tm_mon,
@@ -159,40 +183,41 @@ def get_entry_date(entry):
             published.tm_sec,
             tzinfo=timezone.utc,
         )
+
     except (ValueError, TypeError):
+
         return None
 
 
 # =========================================================
-# 5. COLLECT RECENT NEWS
+# 5. COLLECT NEWS
 # =========================================================
 
-def get_recent_news():
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        hours=48
+def collect_news():
+
+    cutoff = (
+        datetime.now(timezone.utc)
+        - timedelta(hours=48)
     )
 
-    news = []
+    collected = []
     seen_links = set()
     seen_titles = set()
 
     for source, feed_url in RSS_FEEDS.items():
 
         try:
+
             response = SESSION.get(
                 feed_url,
                 timeout=25,
             )
+
             response.raise_for_status()
 
-            feed = feedparser.parse(response.content)
-
-            if not feed.entries:
-                logging.warning(
-                    "No entries received from %s",
-                    source
-                )
-                continue
+            feed = feedparser.parse(
+                response.content
+            )
 
             for entry in feed.entries:
 
@@ -200,9 +225,11 @@ def get_recent_news():
                     entry.get("title", "")
                 )
 
-                link = entry.get("link", "").strip()
+                link = entry.get(
+                    "link", ""
+                ).strip()
 
-                summary = clean_text(
+                description = clean_text(
                     entry.get("summary", "")
                 )
 
@@ -217,140 +244,182 @@ def get_recent_news():
                 if normalized_title in seen_titles:
                     continue
 
-                published_at = get_entry_date(entry)
+                published_at = get_publication_date(
+                    entry
+                )
 
-                # Exclude old articles when their date is known.
-                # If no publication date exists, retain the entry
-                # but do not claim that it is definitely new.
-                if published_at and published_at < cutoff:
+                if (
+                    published_at
+                    and published_at < cutoff
+                ):
                     continue
 
                 seen_links.add(link)
                 seen_titles.add(normalized_title)
 
-                news.append({
+                collected.append({
                     "source": source,
                     "title": title,
-                    "summary": summary[:1200],
+                    "description": description[:1500],
                     "link": link,
-                    "published_at": published_at,
+                    "published_at": (
+                        published_at.isoformat()
+                        if published_at
+                        else None
+                    ),
                 })
 
         except Exception as error:
-            # Never print tokens or API credentials.
+
             logging.warning(
-                "Feed unavailable (%s): %s",
+                "Source unavailable (%s): %s",
                 source,
-                type(error).__name__
+                type(error).__name__,
             )
 
-    # Prefer entries with publication dates, newest first.
-    news.sort(
+    collected.sort(
         key=lambda item: (
             item["published_at"] is not None,
-            item["published_at"]
-            or datetime.min.replace(tzinfo=timezone.utc),
+            item["published_at"] or "",
         ),
         reverse=True,
     )
 
-    return news[:MAX_NEWS]
+    logging.info(
+        "Collected %s headlines.",
+        len(collected)
+    )
+
+    return collected[:MAX_NEWS]
 
 
 # =========================================================
-# 6. AI SUMMARY GENERATOR
+# 6. AI BULLETIN GENERATOR
 # =========================================================
 
-def call_ai(provider, news):
+def request_bulletin(provider, news):
 
     if provider == "openrouter":
+
         key = OPENROUTER_KEY
-        url = (
+
+        endpoint = (
             "https://openrouter.ai/api/v1/"
             "chat/completions"
         )
+
         model = OPENROUTER_MODEL
 
     else:
+
         key = GROQ_KEY
-        url = (
+
+        endpoint = (
             "https://api.groq.com/openai/v1/"
             "chat/completions"
         )
+
         model = GROQ_MODEL
 
     if not key:
         raise RuntimeError(
-            f"{provider} API key is missing."
+            "API key is not configured."
         )
 
-    articles = []
-
-    for index, item in enumerate(news, start=1):
-        articles.append({
-            "number": index,
-            "source": item["source"],
-            "headline": item["title"],
-            "description": item["summary"],
-        })
-
     prompt = f"""
-You are an experienced current-affairs educator
-for Indian banking examinations, especially SBI PO
-and IBPS PO.
+You are a careful current-affairs editor for Indian
+banking examinations: SBI PO and IBPS PO.
 
-TASK:
-Prepare clear, useful, exam-oriented current affairs
-from the supplied RSS headlines and descriptions.
+Create a DAILY HIGH-YIELD CURRENT AFFAIRS BULLETIN.
 
-IMPORTANT ACCURACY RULES:
-1. Use only facts explicitly supported by the supplied input.
-2. Never invent dates, figures, names, rankings, locations,
-   appointments, amounts, causes or outcomes.
-3. Do not pretend that you read the full news article.
-4. A headline alone does not prove additional details.
-5. If the supplied information is insufficient, write:
-   "Limited information in the available feed."
-6. Do not invent banking or RBI connections.
-7. Do not repeat the same fact unnecessarily.
-8. Never create a false exam takeaway.
+SOURCE MATERIAL:
+{json.dumps(news, ensure_ascii=False)}
 
-FORMAT EACH ITEM EXACTLY LIKE THIS:
+STRICT FACT RULES:
 
-📰 HEADLINE
-Write a clear, professional headline. Preserve the
-meaning of the original headline.
+1. Use only information explicitly supported by the
+   supplied headlines and descriptions.
 
-📌 WHAT HAPPENED?
-Explain the available information in simple English.
-Use 2-3 sentences when enough information is available.
-Do not add unsupported background information.
+2. Do not invent names, dates, amounts, rankings,
+   appointments, policy rates, schemes or facts.
 
-🎯 EXAM TAKEAWAY
-State the most relevant exam fact supported by the input.
-If there is no clear exam fact, say that the feed does
-not provide enough information for a reliable takeaway.
+3. Do not pretend to have read the full article.
 
-💡 REMEMBER
-Give one important fact only if explicitly supported
-by the supplied information. Otherwise omit this section.
+4. Do not infer details from a headline alone.
 
-STYLE:
-- Use simple, natural English.
-- Avoid vague filler and repetitive explanations.
-- Keep each news item concise.
-- Do not use Markdown tables.
-- Do not generate MCQs yet.
-- Preserve the original item numbers.
-- Do not output HTML tags.
-- Do not include API/provider names or promotional text.
+5. Exclude stories that have little competitive-exam value,
+   such as routine local incidents, ordinary disruptions,
+   generic political accusations and crime reports,
+   unless there is a clearly supported major national
+   or policy significance.
 
-NEWS INPUT:
-{articles}
+6. Prioritize:
+   - Banking and Economy
+   - RBI and financial institutions
+   - Government schemes and policies
+   - Reports, rankings and indices
+   - National and International affairs
+   - Important appointments and awards
+   - Defence, Science and Technology
+   - Important Environment news
+
+7. Prefer official RBI and PIB announcements where
+   the supplied data supports the relevant information.
+
+8. Do not invent a connection to banking or static GK.
+
+9. If information is too limited to produce a useful
+   factual exam point, exclude that story.
+
+10. Return fewer stories rather than filling the bulletin
+    with weak or unsupported material.
+
+11. Never fabricate RBI policy rates. Do not provide
+    policy rates unless the supplied source explicitly
+    contains the rate and its context.
+
+12. Never create a false exam takeaway.
+
+OUTPUT:
+Return valid JSON only. No Markdown code fences.
+Use this structure:
+
+{{
+  "date": "DD Month YYYY",
+  "items": [
+    {{
+      "source_number": 1,
+      "category": "Banking & Economy",
+      "headline": "Concise factual headline",
+      "what_happened": "Short explanation supported by input",
+      "exam_point": "One useful supported exam fact"
+    }}
+  ]
+}}
+
+CATEGORY MUST BE ONE OF:
+
+- Banking & Economy
+- National & International
+- Government Schemes & Reports
+- Defence, Science & Technology
+- Environment
+- Appointments & Awards
+
+RULES FOR ITEMS:
+
+- Include the original source_number from the input.
+- Include no more than {MAX_SELECTED_NEWS} items.
+- Keep explanations concise and useful.
+- Avoid repeating the same information.
+- The exam_point must be explicitly supported by the input.
+- If there are no suitable stories, return an empty items list.
+- Do not create a static GK fact from general memory.
+- Do not include fabricated statistics or extra details.
 """
 
     response = SESSION.post(
-        url,
+        endpoint,
         headers={
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
@@ -361,10 +430,9 @@ NEWS INPUT:
                 {
                     "role": "system",
                     "content": (
-                        "You are a careful factual current-affairs "
-                        "educator. Never fabricate information. "
-                        "Treat supplied news as source material, "
-                        "not as permission to invent missing facts."
+                        "You are a strict factual editor. "
+                        "Return valid JSON only. "
+                        "Never invent information."
                     ),
                 },
                 {
@@ -373,7 +441,7 @@ NEWS INPUT:
                 },
             ],
             "temperature": 0.1,
-            "max_tokens": 2200,
+            "max_tokens": 3000,
         },
         timeout=90,
     )
@@ -388,242 +456,318 @@ NEWS INPUT:
         .get("content", "")
     )
 
-    if not isinstance(content, str) or not content.strip():
+    if not isinstance(content, str):
         raise RuntimeError(
-            "The summary service returned empty content."
+            "Invalid response from summary service."
         )
 
-    return content.strip()
+    content = content.strip()
+
+    # Handle accidental Markdown code fences.
+    content = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        content,
+        flags=re.IGNORECASE,
+    )
+
+    content = re.sub(
+        r"\s*```$",
+        "",
+        content,
+    )
+
+    result = json.loads(content)
+
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            "Invalid bulletin format."
+        )
+
+    if not isinstance(result.get("items"), list):
+        raise RuntimeError(
+            "Bulletin is missing its items list."
+        )
+
+    return result
 
 
-def generate_summaries(news):
+def generate_bulletin(news):
 
-    # Try the first provider, then the backup.
-    providers = [
+    for provider, key in [
         ("openrouter", OPENROUTER_KEY),
         ("groq", GROQ_KEY),
-    ]
-
-    for provider, key in providers:
+    ]:
 
         if not key:
             continue
 
         try:
-            result = call_ai(provider, news)
 
-            logging.info(
-                "Summary generation completed."
+            bulletin = request_bulletin(
+                provider,
+                news
             )
 
-            # The provider name is deliberately not sent to Telegram.
-            return result
+            logging.info(
+                "Bulletin generation successful."
+            )
+
+            return bulletin
 
         except Exception as error:
+
             logging.warning(
-                "Summary service failed (%s): %s",
+                "Bulletin generation failed (%s): %s",
                 provider,
-                type(error).__name__
+                type(error).__name__,
             )
 
     return None
 
 
 # =========================================================
-# 7. TELEGRAM RICH TEXT FORMATTER
+# 7. VALIDATE AI OUTPUT AGAINST INPUT
 # =========================================================
 
-def format_rich_text(text):
-    """
-    Escape generated content safely, then bold recognized
-    section headings. This prevents invalid AI HTML.
-    """
+def validate_bulletin(bulletin, news):
 
-    output = []
+    if not bulletin:
+        return []
 
-    headings = (
-        "📰 HEADLINE",
-        "📌 WHAT HAPPENED?",
-        "🎯 EXAM TAKEAWAY",
-        "💡 REMEMBER",
+    valid_source_numbers = set(
+        range(1, len(news) + 1)
     )
 
-    for line in text.splitlines():
+    allowed_categories = {
+        "Banking & Economy",
+        "National & International",
+        "Government Schemes & Reports",
+        "Defence, Science & Technology",
+        "Environment",
+        "Appointments & Awards",
+    }
 
-        safe_line = html.escape(
-            line,
-            quote=False
+    validated = []
+    seen_sources = set()
+
+    for item in bulletin.get("items", []):
+
+        if not isinstance(item, dict):
+            continue
+
+        try:
+            source_number = int(
+                item.get("source_number")
+            )
+        except (ValueError, TypeError):
+            continue
+
+        if source_number not in valid_source_numbers:
+            continue
+
+        if source_number in seen_sources:
+            continue
+
+        category = item.get("category", "")
+
+        if category not in allowed_categories:
+            continue
+
+        headline = clean_text(
+            item.get("headline", "")
         )
 
-        stripped = line.strip()
+        explanation = clean_text(
+            item.get("what_happened", "")
+        )
 
-        if any(
-            stripped.startswith(heading)
-            for heading in headings
-        ):
-            output.append(
-                f"<b>{safe_line}</b>"
-            )
+        exam_point = clean_text(
+            item.get("exam_point", "")
+        )
 
-        elif stripped.startswith("📰 "):
-            output.append(
-                f"<b>{safe_line}</b>"
-            )
+        if not headline or not explanation or not exam_point:
+            continue
 
-        else:
-            output.append(safe_line)
+        original = news[source_number - 1]
 
-    return "\n".join(output)
+        validated.append({
+            "source_number": source_number,
+            "category": category,
+            "headline": headline[:400],
+            "what_happened": explanation[:1200],
+            "exam_point": exam_point[:600],
+            "source": original["source"],
+            "link": original["link"],
+        })
+
+        seen_sources.add(source_number)
+
+        if len(validated) >= MAX_SELECTED_NEWS:
+            break
+
+    return validated
 
 
 # =========================================================
-# 8. ORIGINAL SOURCE LINKS
+# 8. TELEGRAM HTML FORMAT
 # =========================================================
 
-def format_source_links(news):
+CATEGORY_STYLE = {
+    "Banking & Economy": "🟢",
+    "National & International": "🔵",
+    "Government Schemes & Reports": "🟡",
+    "Defence, Science & Technology": "🟣",
+    "Environment": "🌿",
+    "Appointments & Awards": "🟠",
+}
+
+
+def safe_html(text):
+
+    return html.escape(
+        str(text or ""),
+        quote=True,
+    )
+
+
+def build_telegram_message(items, today):
 
     lines = [
+        "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b> 🪷",
+        f"📅 <b>{safe_html(today)}</b>",
+        "🏦 <b>BANKING & GA EXAM BULLETIN</b>",
+        "🎯 SBI PO • IBPS PO",
         "",
+        "🏆 <b>HIGH-YIELD EXAM POINTS ONLY</b>",
         "━━━━━━━━━━━━━━━━━━",
-        "🔗 <b>ORIGINAL NEWS SOURCES</b>",
         "",
     ]
 
-    for index, item in enumerate(news, start=1):
-
-        title = html.escape(
-            item["title"][:180],
-            quote=False
-        )
-
-        source = html.escape(
-            item["source"],
-            quote=False
-        )
-
-        link = html.escape(
-            item["link"],
-            quote=True
-        )
-
-        lines.append(
-            f'{index}. <b>{source}</b>\n'
-            f'<a href="{link}">{title}</a>\n'
-        )
-
-    return "\n".join(lines)
-
-
-# =========================================================
-# 9. MAIN DAILY POST
-# =========================================================
-
-def main():
-
-    today = datetime.now(IST).strftime(
-        "%d %B %Y"
-    )
-
-    logging.info(
-        "Starting Daily Current Affairs By Ph."
-    )
-
-    news = get_recent_news()
-
-    header = (
-        "🪷 <b>DAILY CURRENT AFFAIRS BY PH</b> 🪷\n"
-        f"📅 <b>{today}</b>\n"
-        "🎯 SBI PO  •  IBPS PO\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-    )
-
-    if not news:
-
-        message = (
-            header
-            + "⚠️ <b>No recent headlines collected.</b>\n\n"
-            + "The configured news feeds did not provide "
-              "usable headlines. Please check the original "
-              "sources manually.\n\n"
-            + "━━━━━━━━━━━━━━━━━━\n"
-            + "🪷 <b>Created by Ph</b>"
-        )
-
-        send_telegram(message)
-
-        logging.info(
-            "Sent the no-news notification."
-        )
-
-        return
-
-    summaries = generate_summaries(news)
-
-    if summaries:
-
-        formatted_summaries = format_rich_text(
-            summaries
-        )
-
-        message = (
-            header
-            + formatted_summaries
-            + "\n\n"
-            + format_source_links(news)
-            + "\n\n━━━━━━━━━━━━━━━━━━\n"
-            + "🪷 <b>Created by Ph</b>"
-        )
-
-    else:
-
-        # Safe fallback: send original headlines if both
-        # summary services are unavailable.
-        lines = [
-            header,
-            "⚠️ <b>Detailed explanations are temporarily "
-            "unavailable.</b>",
-            "",
-            "📰 <b>AVAILABLE HEADLINES</b>",
-            "",
-        ]
-
-        for index, item in enumerate(news, start=1):
-
-            title = html.escape(
-                item["title"],
-                quote=False
-            )
-
-            source = html.escape(
-                item["source"],
-                quote=False
-            )
-
-            link = html.escape(
-                item["link"],
-                quote=True
-            )
-
-            lines.append(
-                f"<b>{index}. {title}</b>\n"
-                f"📌 {source}\n"
-                f'<a href="{link}">Read original news</a>\n'
-            )
+    if not items:
 
         lines.extend([
-            "━━━━━━━━━━━━━━━━━━",
+            "⚠️ No sufficiently useful stories passed "
+            "the current selection criteria.",
+            "",
+            "Please check official sources manually.",
+            "",
             "🪷 <b>Created by Ph</b>",
         ])
 
-        message = "\n".join(lines)
+        return "\n".join(lines)
 
-    send_telegram(message)
+    grouped = {}
 
-    logging.info(
-        "Daily post sent. News items: %d",
-        len(news)
-    )
+    for item in items:
+
+        grouped.setdefault(
+            item["category"],
+            []
+        ).append(item)
+
+    counter = 0
+
+    for category, category_items in grouped.items():
+
+        emoji = CATEGORY_STYLE.get(
+            category,
+            "🔹"
+        )
+
+        lines.append(
+            f"{emoji} <b>{safe_html(category.upper())}</b>"
+        )
+
+        lines.append("")
+
+        for item in category_items:
+
+            counter += 1
+
+            headline = safe_html(
+                item["headline"]
+            )
+
+            explanation = safe_html(
+                item["what_happened"]
+            )
+
+            exam_point = safe_html(
+                item["exam_point"]
+            )
+
+            link = safe_html(
+                item["link"]
+            )
+
+            lines.extend([
+                f"<b>{counter}. {headline}</b>",
+                "",
+                f"📌 {explanation}",
+                "",
+                f"🎯 <b>Exam Point:</b> {exam_point}",
+                "",
+                f'🔗 <a href="{link}">Original source</a>',
+                "",
+                "───────────────────",
+                "",
+            ])
+
+    lines.extend([
+        "🧠 <b>REVISION STRATEGY</b>",
+        "Revise the important facts above. "
+        "Verify figures and dates from the original "
+        "official announcement before memorising them.",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "🪷 <b>Created by Ph</b>",
+    ])
+
+    message = "\n".join(lines)
+
+    # Telegram sendMessage has a 4096-character limit.
+    # Keep the post below that limit.
+    if len(message) > 3900:
+
+        message = message[:3850]
+
+        # Avoid cutting through an HTML entity.
+        message += (
+            "\n\n━━━━━━━━━━━━━━━━━━\n"
+            "🪷 <b>Created by Ph</b>"
+        )
+
+    return message
 
 
-if __name__ == "__main__":
-    main()
+# =========================================================
+# 9. RTF DOCUMENT GENERATOR
+# =========================================================
+
+def rtf_escape(text):
+
+    text = str(text or "")
+
+    result = []
+
+    for character in text:
+
+        code = ord(character)
+
+        if character == "\\":
+            result.append(r"\\")
+        elif character == "{":
+            result.append(r"\{")
+        elif character == "}":
+            result.append(r"\}")
+        elif character == "\n":
+            result.append(r"\line ")
+        elif code < 128:
+            result.append(character)
+        else:
+            # RTF Unicode escape; signed 16-bit representation.
+            if code <= 0xFFFF:
+                signed = (
+                    code if code < 32768
+                    else code - 655
