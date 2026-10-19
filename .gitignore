@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite3
+pycache/
+*.py[cod]
+.venv/
+venv/
+secrets.json
+token.txt
