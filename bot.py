@@ -1048,9 +1048,7 @@ def rtf_paragraph(text, bold=False, size=22, color=1):
 
 
 def image_to_rtf(image_bytes, width=420):
-    """
-    Embed a JPEG image into the RTF as hexadecimal data.
-    """
+    """Embed a JPEG image correctly in an RTF document."""
 
     if not image_bytes:
         return ""
@@ -1069,17 +1067,25 @@ def image_to_rtf(image_bytes, width=420):
         )
 
         jpeg_bytes = output.getvalue()
-
         hex_data = jpeg_bytes.hex()
 
-        width_twips = width * 15
+        # Convert pixel dimensions to RTF twips.
+        width_twips = image.width * 15
+        height_twips = image.height * 15
 
         return (
             "{\\pard\\qc "
-            f"\\jpegblip\\picwgoal{width_twips} "
-            "\\pichgoal3000 "
-            + hex_data
-            + "\\par}\n"
+            "{\\pict\\jpegblip"
+            f"\\picw{image.width}"
+            f"\\pich{image.height}"
+            f"\\picwgoal{width_twips}"
+            f"\\pichgoal{height_twips}\n"
+            + "\n".join(
+                hex_data[i:i + 128]
+                for i in range(0, len(hex_data), 128)
+            )
+            + "}"
+            "\\par}\n"
         )
 
     except Exception as exc:
