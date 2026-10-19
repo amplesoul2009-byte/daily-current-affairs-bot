@@ -272,9 +272,11 @@ RSS RECORDS:
 """.strip()
 
 
-def call_openrouter(prompt):
+": {"type": "json_object"},
+        },def call_openrouter(prompt):
     if not OPENROUTER_KEY:
         return None
+
     response = requests.post(
         "https://openrouter.ai/api/v1/chat/completions",
         headers={
@@ -288,18 +290,59 @@ def call_openrouter(prompt):
             "temperature": 0.1,
             "max_tokens": 12000,
             "messages": [
-                {"role": "system", "content": "Return only valid JSON. Be conservative and source-grounded."},
+                {
+                    "role": "system",
+                    "content": "Return only valid JSON. Be conservative and source-grounded.",
+                },
                 {"role": "user", "content": prompt},
             ],
             "response_format": {"type": "json_object"},
         },
         timeout=90,
     )
+
     if not response.ok:
-        raise RuntimeError(f"OpenRouter HTTP {response.status_code}: {response.text[:400]}")
+        raise RuntimeError(
+            f"OpenRouter HTTP {response.status_code}: {response.text[:400]}"
+        )
+
     data = response.json()
     return data["choices"][0]["message"]["content"]
-      def call_groq(prompt):
+
+
+def call_groq(prompt):
+    if not GROQ_KEY:
+        return None
+
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {GROQ_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": GROQ_MODEL,
+            "temperature": 0.1,
+            "max_tokens": 12000,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Return only valid JSON. Be conservative and source-grounded.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        },
+        timeout=90,
+    )
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Groq HTTP {response.status_code}: {response.text[:400]}"
+        )
+
+    data = response.json()
+    return data["choices"][0]["message"]["content"] (prompt):
     if not GROQ_KEY:
         return None
     response = requests.post(
@@ -316,8 +359,7 @@ def call_openrouter(prompt):
                 {"role": "system", "content": "Return only valid JSON. Be conservative and source-grounded."},
                 {"role": "user", "content": prompt},
             ],
-            "response_format": {"type": "json_object"},
-        },
+            "response_format
         timeout=90,
     )
     if not response.ok:
