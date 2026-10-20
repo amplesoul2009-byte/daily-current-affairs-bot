@@ -3,285 +3,369 @@ import logging
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-Application,
-CommandHandler,
-CallbackQueryHandler,
-ContextTypes,
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
 )
 
----------------- CONFIGURATION ----------------
+# ---------------- CONFIGURATION ----------------
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID", "").strip()
 
 logging.basicConfig(
-format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logger = logging.getLogger(name)
 
----------------- ADMIN CHECK ----------------
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------- ADMIN CHECK ----------------
 
 def is_admin(update: Update) -> bool:
-user = update.effective_user
-return bool(user and ADMIN_ID.isdigit() and user.id == int(ADMIN_ID))
+    user = update.effective_user
 
-async def deny_access(update: Update) -> None:
-if update.effective_message:
-await update.effective_message.reply_text(
-"⛔ This command is available to the administrator only."
-)
+    return (
+        user is not None
+        and ADMIN_ID.isdigit()
+        and user.id == int(ADMIN_ID)
+    )
 
----------------- DASHBOARD ----------------
 
-def dashboard_keyboard():
-return InlineKeyboardMarkup([
-[
-InlineKeyboardButton("📊 Status", callback_data="status"),
-InlineKeyboardButton("📝 Generate", callback_data="generate"),
-],
-[
-InlineKeyboardButton("👁 Preview", callback_data="preview"),
-InlineKeyboardButton("✅ Approve", callback_data="approve"),
-],
-[
-InlineKeyboardButton("❌ Reject", callback_data="reject"),
-InlineKeyboardButton("ℹ️ Help", callback_data="help"),
-],
-])
+async def require_admin(update: Update) -> bool:
+    if is_admin(update):
+        return True
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-await update.effective_message.reply_text(
-"🪷 Welcome to Ph Admin Control Bot!\n\n"
-"Manage your Daily Current Affairs Bot from here.\n\n"
-"Commands:\n"
-"/start - Start the bot\n"
-"/help - Show commands\n"
-"/about - About this bot\n"
-"/admin - Open admin dashboard",
-)
+    message = update.effective_message
+
+    if message:
+        await message.reply_text(
+            "⛔ This command is restricted to the administrator."
+        )
+
+    return False
+
+
+# ---------------- DASHBOARD ----------------
+
+def dashboard_keyboard() -> InlineKeyboardMarkup:
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                "📊 Status",
+                callback_data="status",
+            ),
+            InlineKeyboardButton(
+                "📝 Generate",
+                callback_data="generate",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "👁 Preview",
+                callback_data="preview",
+            ),
+            InlineKeyboardButton(
+                "✅ Approve",
+                callback_data="approve",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "❌ Reject",
+                callback_data="reject",
+            ),
+            InlineKeyboardButton(
+                "ℹ️ Help",
+                callback_data="help",
+            ),
+        ],
+    ]
+
+    return InlineKeyboardMarkup(keyboard)
+
+
+# ---------------- PUBLIC COMMANDS ----------------
+
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    await update.effective_message.reply_text(
+        "🪷 Welcome to Ph Admin Control Bot!\n\n"
+        "Your control panel for the Daily Current Affairs project.\n\n"
+        "Commands:\n"
+        "/start - Start the bot\n"
+        "/help - Show commands\n"
+        "/about - About the bot\n"
+        "/admin - Open admin dashboard"
+    )
+
 
 async def help_command(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-await update.effective_message.reply_text(
-"📚 Available commands\n\n"
-"Public commands:\n"
-"/start\n"
-"/help\n"
-"/about\n\n"
-"Admin commands:\n"
-"/admin - Open dashboard\n"
-"/status - Check bot status\n"
-"/generate - Request a draft\n"
-"/preview - Preview draft status\n"
-"/approve - Approval placeholder\n"
-"/reject - Rejection placeholder\n\n"
-"Note: Generation and approval are not yet connected "
-"to the actual news and quiz pipeline."
-)
+    await update.effective_message.reply_text(
+        "📚 COMMANDS\n\n"
+        "Public:\n"
+        "/start\n"
+        "/help\n"
+        "/about\n\n"
+        "Administrator:\n"
+        "/admin - Open dashboard\n"
+        "/status - Check bot status\n"
+        "/generate - Request content generation\n"
+        "/preview - Check draft preview\n"
+        "/approve - Approval placeholder\n"
+        "/reject - Rejection placeholder\n\n"
+        "Note: Content generation, approval, and publishing "
+        "are not connected to the main bot yet."
+    )
 
-async def about(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-await update.effective_message.reply_text(
-"🪷 Ph Admin Control Bot\n\n"
-"A control panel for the Daily Current Affairs project.\n"
-"Content generation, preview, and approval integration "
-"will be added in a later step."
-)
+
+async def about(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    await update.effective_message.reply_text(
+        "🪷 PH ADMIN CONTROL BOT\n\n"
+        "A control panel for the Daily Current Affairs project.\n\n"
+        "The dashboard is operational when the bot is running. "
+        "Integration with the news, RTF, and quiz generator "
+        "is a separate step."
+    )
+
+
+# ---------------- ADMIN DASHBOARD ----------------
 
 async def admin_dashboard(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-if not is_admin(update):
-await deny_access(update)
-return
+    if not await require_admin(update):
+        return
 
-await update.effective_message.reply_text(
-    "🛠 PH ADMIN DASHBOARD\n\n"
-    "Choose an action:",
-    reply_markup=dashboard_keyboard(),
-)
+    await update.effective_message.reply_text(
+        "🛠 PH ADMIN DASHBOARD\n\n"
+        "Choose an action:",
+        reply_markup=dashboard_keyboard(),
+    )
 
----------------- ADMIN COMMANDS ----------------
+
+# ---------------- ADMIN COMMANDS ----------------
 
 async def status(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-if not is_admin(update):
-await deny_access(update)
-return
+    if not await require_admin(update):
+        return
 
-await update.effective_message.reply_text(
-    "🟢 Admin Control Bot is running.\n\n"
-    "📝 Draft generation: Not connected\n"
-    "👁 Preview system: Not connected\n"
-    "✅ Approval system: Not connected\n"
-    "📰 News/RTF/quiz pipeline: Not connected"
-)
+    await update.effective_message.reply_text(
+        "🟢 ADMIN BOT STATUS\n\n"
+        "Admin Control Bot: Running\n"
+        "Dashboard: Available\n\n"
+        "Main content generator: Not connected\n"
+        "Draft preview system: Not connected\n"
+        "Approval workflow: Not connected\n"
+        "Automatic publishing: Not connected"
+    )
+
 
 async def generate(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-if not is_admin(update):
-await deny_access(update)
-return
+    if not await require_admin(update):
+        return
 
-await update.effective_message.reply_text(
-    "📝 Draft generation is not connected yet.\n\n"
-    "No content has been generated or published."
-)
+    await update.effective_message.reply_text(
+        "📝 GENERATION NOT CONNECTED\n\n"
+        "The main news and quiz generator has not been connected "
+        "to this dashboard yet.\n\n"
+        "No content has been generated or published."
+    )
+
 
 async def preview(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-if not is_admin(update):
-await deny_access(update)
-return
+    if not await require_admin(update):
+        return
 
-await update.effective_message.reply_text(
-    "👁 No draft preview is available yet.\n\n"
-    "The preview system must be connected to the content generator."
-)
+    await update.effective_message.reply_text(
+        "👁 DRAFT PREVIEW\n\n"
+        "The draft storage and preview system are not connected yet.\n\n"
+        "There is no draft available to preview."
+    )
+
 
 async def approve(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-if not is_admin(update):
-await deny_access(update)
-return
+    if not await require_admin(update):
+        return
 
-await update.effective_message.reply_text(
-    "⚠️ Approval is not connected to the publishing pipeline.\n\n"
-    "Nothing has been published."
-)
+    await update.effective_message.reply_text(
+        "⚠️ APPROVAL UNAVAILABLE\n\n"
+        "The approval workflow is not connected to the publishing "
+        "system yet.\n\n"
+        "Nothing has been published."
+    )
+
 
 async def reject(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-if not is_admin(update):
-await deny_access(update)
-return
+    if not await require_admin(update):
+        return
 
-await update.effective_message.reply_text(
-    "ℹ️ Draft rejection is not connected yet.\n"
-    "No content has been changed or published."
-)
+    await update.effective_message.reply_text(
+        "ℹ️ REJECTION UNAVAILABLE\n\n"
+        "The draft management system is not connected yet.\n\n"
+        "No content has been changed."
+    )
 
----------------- BUTTON HANDLER ----------------
+
+# ---------------- BUTTON HANDLER ----------------
 
 async def button_handler(
-update: Update,
-context: ContextTypes.DEFAULT_TYPE,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-query = update.callback_query
-await query.answer()
+    query = update.callback_query
 
-if not is_admin(update):
-    await query.edit_message_text(
-        "⛔ This dashboard is available to the administrator only."
-    )
-    return
+    if query is None:
+        return
 
-actions = {
-    "status": status,
-    "generate": generate,
-    "preview": preview,
-    "approve": approve,
-    "reject": reject,
-    "help": help_command,
-}
+    await query.answer()
 
-handler = actions.get(query.data)
+    if not is_admin(update):
+        await query.message.reply_text(
+            "⛔ This dashboard is restricted to the administrator."
+        )
+        return
 
-if handler is None:
-    await query.edit_message_text("Unknown action.")
-    return
-
-# Reuse the command handler's logic without requiring a command message.
-if query.data == "help":
-    await query.edit_message_text(
-        "📚 Admin commands\n\n"
-        "/status - Check status\n"
-        "/generate - Request a draft\n"
-        "/preview - Preview draft status\n"
-        "/approve - Approval placeholder\n"
-        "/reject - Rejection placeholder"
-    )
-else:
-    messages = {
+    responses = {
         "status": (
-            "🟢 Admin Control Bot is running.\n\n"
-            "Draft generation, preview, approval, and publishing "
-            "are not connected yet."
+            "🟢 ADMIN BOT STATUS\n\n"
+            "Admin Control Bot: Running\n"
+            "Dashboard: Available\n\n"
+            "Content generator: Not connected\n"
+            "Draft preview: Not connected\n"
+            "Approval workflow: Not connected\n"
+            "Publishing: Not connected"
         ),
         "generate": (
-            "📝 Generation is not connected yet.\n"
-            "No content has been generated or published."
+            "📝 GENERATION NOT CONNECTED\n\n"
+            "The main content generator has not been integrated yet.\n"
+            "No content has been published."
         ),
         "preview": (
-            "👁 Preview is not connected yet.\n"
-            "No draft is available."
+            "👁 PREVIEW NOT AVAILABLE\n\n"
+            "The draft storage system has not been connected yet."
         ),
         "approve": (
-            "⚠️ Approval is not connected yet.\n"
+            "⚠️ APPROVAL NOT CONNECTED\n\n"
             "Nothing has been published."
         ),
         "reject": (
-            "ℹ️ Rejection is not connected yet."
+            "ℹ️ REJECTION NOT CONNECTED\n\n"
+            "No content has been changed."
+        ),
+        "help": (
+            "📚 ADMIN COMMANDS\n\n"
+            "/admin - Dashboard\n"
+            "/status - Bot status\n"
+            "/generate - Generate content\n"
+            "/preview - Preview draft\n"
+            "/approve - Approve draft\n"
+            "/reject - Reject draft"
         ),
     }
-    await query.edit_message_text(messages[query.data])
 
----------------- ERROR HANDLER ----------------
+    response = responses.get(query.data)
+
+    if response is None:
+        await query.message.reply_text("Unknown dashboard action.")
+        return
+
+    await query.message.reply_text(response)
+
+
+# ---------------- ERROR HANDLER ----------------
 
 async def error_handler(
-update: object,
-context: ContextTypes.DEFAULT_TYPE,
+    update: object,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-logger.error(
-"An error occurred while processing an update:",
-exc_info=context.error,
-)
+    error = context.error
 
----------------- MAIN ----------------
+    if error is not None:
+        logger.error(
+            "An error occurred while processing an update.",
+            exc_info=(
+                type(error),
+                error,
+                error.__traceback__,
+            ),
+        )
+
+
+# ---------------- MAIN ----------------
 
 def main() -> None:
-if not TOKEN:
-raise RuntimeError(
-"TELEGRAM_BOT_TOKEN is missing. Set it in FadeHost environment variables."
-)
+    if not TOKEN:
+        raise RuntimeError(
+            "TELEGRAM_BOT_TOKEN is missing from environment variables."
+        )
 
-if not ADMIN_ID.isdigit():
-    raise RuntimeError(
-        "TELEGRAM_ADMIN_ID is missing or invalid. Set your numeric Telegram user ID."
+    if not ADMIN_ID.isdigit():
+        raise RuntimeError(
+            "TELEGRAM_ADMIN_ID is missing or must be a numeric Telegram ID."
+        )
+
+    application = (
+        Application.builder()
+        .token(TOKEN)
+        .build()
     )
 
-app = Application.builder().token(TOKEN).build()
+    # Public commands
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("about", about))
 
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CommandHandler("help", help_command))
-app.add_handler(CommandHandler("about", about))
+    # Administrator commands
+    application.add_handler(
+        CommandHandler("admin", admin_dashboard)
+    )
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("generate", generate))
+    application.add_handler(CommandHandler("preview", preview))
+    application.add_handler(CommandHandler("approve", approve))
+    application.add_handler(CommandHandler("reject", reject))
 
-app.add_handler(CommandHandler("admin", admin_dashboard))
-app.add_handler(CommandHandler("status", status))
-app.add_handler(CommandHandler("generate", generate))
-app.add_handler(CommandHandler("preview", preview))
-app.add_handler(CommandHandler("approve", approve))
-app.add_handler(CommandHandler("reject", reject))
+    # Dashboard buttons
+    application.add_handler(
+        CallbackQueryHandler(button_handler)
+    )
 
-app.add_handler(CallbackQueryHandler(button_handler))
-app.add_error_handler(error_handler)
+    # Error logging
+    application.add_error_handler(error_handler)
 
-logger.info("Ph Admin Control Bot is starting...")
-app.run_polling()
+    logger.info("Ph Admin Control Bot is starting...")
 
-if name == "main":
-main()
+    application.run_polling()
+
+
+if __name__ == "__main__":
+    main()
