@@ -1,20 +1,19 @@
 name: Daily Current Affairs
 
 'on':
-workflow_dispatch:
-schedule:
-- cron: "30 1 * * *"
+  workflow_dispatch:
+  schedule:
+    - cron: "30 1 * * *"
 
 permissions:
-contents: write
+  contents: write
 
 jobs:
-publish:
-runs-on: ubuntu-latest
-timeout-minutes: 45
-
-steps:
-  - name: Checkout repository
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
     uses: actions/checkout@v4
 
   - name: Set up Python
