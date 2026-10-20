@@ -1,5 +1,10 @@
-import os
+import asyncio
+import json
 import logging
+import os
+import threading
+from pathlib import Path
+from typing import Any
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -9,361 +14,340 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# ---------------- CONFIGURATION ----------------
+import generator
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+# ---------------- CONFIGURATION ----------------
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()  # Admin Control Bot token
 ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID", "").strip()
+DRAFT_FILE = Path(os.getenv("DRAFT_FILE", "data/current_draft.json"))
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-
 logging.getLogger("httpx").setLevel(logging.WARNING)
-
 logger = logging.getLogger(__name__)
 
+# Serialize generate/approve/reject operations in this process.
+workflow_lock = threading.Lock()
 
-# ---------------- ADMIN CHECK ----------------
 
+# ---------------- ADMIN / STORAGE ----------------
 def is_admin(update: Update) -> bool:
     user = update.effective_user
-
-    return (
-        user is not None
-        and ADMIN_ID.isdigit()
-        and user.id == int(ADMIN_ID)
-    )
+    return user is not None and ADMIN_ID.isdigit() and user.id == int(ADMIN_ID)
 
 
 async def require_admin(update: Update) -> bool:
     if is_admin(update):
         return True
-
     message = update.effective_message
-
     if message:
-        await message.reply_text(
-            "⛔ This command is restricted to the administrator."
-        )
-
+        await message.reply_text("⛔ This command is restricted to the administrator.")
     return False
 
 
-# ---------------- DASHBOARD ----------------
+def load_state() -> dict[str, Any]:
+    try:
+        if DRAFT_FILE.exists():
+            with DRAFT_FILE.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Could not read draft state file")
+    return {}
 
-def dashboard_keyboard() -> InlineKeyboardMarkup:
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "📊 Status",
-                callback_data="status",
-            ),
-            InlineKeyboardButton(
-                "📝 Generate",
-                callback_data="generate",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "👁 Preview",
-                callback_data="preview",
-            ),
-            InlineKeyboardButton(
-                "✅ Approve",
-                callback_data="approve",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "❌ Reject",
-                callback_data="reject",
-            ),
-            InlineKeyboardButton(
-                "ℹ️ Help",
-                callback_data="help",
-            ),
-        ],
+
+def save_state(state: dict[str, Any]) -> None:
+    DRAFT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = DRAFT_FILE.with_suffix(DRAFT_FILE.suffix + ".tmp")
+    with temp.open("w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    temp.replace(DRAFT_FILE)
+
+
+def pending_draft() -> dict[str, Any] | None:
+    state = load_state()
+    if state.get("status") == "pending" and isinstance(state.get("bulletin"), dict):
+        return state
+    return None
+
+
+def build_preview(bulletin: dict[str, Any]) -> str:
+    lines = [
+        f"🪷 DAILY CURRENT AFFAIRS — {generator.CURRENT_DATE}",
+        "🔎 PRIVATE DRAFT — NOT PUBLISHED",
+        "",
     ]
+    for section in bulletin.get("sections", []):
+        lines.append(f"\n📌 {section.get('name', 'Section')}")
+        for story in section.get("stories", []):
+            lines.append(f"• {story.get('headline', '')}")
+            lines.append(f"  {story.get('summary', '')}")
+            if story.get("url"):
+                lines.append(f"  Source: {story['url']}")
+    lines.append("\n📝 QUIZ DRAFT")
+    quiz = bulletin.get("quiz", [])
+    if not quiz:
+        lines.append("No quiz questions passed validation.")
+    for i, q in enumerate(quiz, 1):
+        lines.append(f"\nQ{i}. {q.get('question', '')}")
+        for j, option in enumerate(q.get("options", [])):
+            lines.append(f"  {chr(65 + j)}. {option}")
+        options = q.get("options", [])
+        correct_id = q.get("correct_option_id")
+        if isinstance(correct_id, int) and 0 <= correct_id < len(options):
+            lines.append(f"  Answer: {options[correct_id]}")
+        if q.get("explanation"):
+            lines.append(f"  Explanation: {q['explanation']}")
+        if q.get("url"):
+            lines.append(f"  Source: {q['url']}")
+    return "\n".join(lines)
 
-    return InlineKeyboardMarkup(keyboard)
+
+async def send_long_message(update: Update, text: str) -> None:
+    # Telegram text messages are limited to 4096 characters; leave a margin.
+    message = update.effective_message
+    if not message:
+        return
+    limit = 3800
+    while text:
+        if len(text) <= limit:
+            chunk, text = text, ""
+        else:
+            split_at = text.rfind("\n", 0, limit)
+            if split_at < 500:
+                split_at = limit
+            chunk, text = text[:split_at], text[split_at:].lstrip("\n")
+        await message.reply_text(chunk, disable_web_page_preview=True)
 
 
-# ---------------- PUBLIC COMMANDS ----------------
+# ---------------- DASHBOARD ----------------
+def dashboard_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Status", callback_data="status"), InlineKeyboardButton("📝 Generate", callback_data="generate")],
+        [InlineKeyboardButton("👁 Preview", callback_data="preview"), InlineKeyboardButton("✅ Approve & Publish", callback_data="approve")],
+        [InlineKeyboardButton("❌ Reject", callback_data="reject"), InlineKeyboardButton("ℹ️ Help", callback_data="help")],
+    ])
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "🪷 Welcome to Ph Admin Control Bot!\n\n"
-        "Your control panel for the Daily Current Affairs project.\n\n"
-        "Commands:\n"
-        "/start - Start the bot\n"
-        "/help - Show commands\n"
-        "/about - About the bot\n"
-        "/admin - Open admin dashboard"
+        "Generate a private draft, review it, then approve it before publishing.\n\n"
+        "/admin — dashboard\n/help — commands\n/about — about"
     )
 
 
-async def help_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "📚 COMMANDS\n\n"
-        "Public:\n"
-        "/start\n"
-        "/help\n"
-        "/about\n\n"
-        "Administrator:\n"
-        "/admin - Open dashboard\n"
-        "/status - Check bot status\n"
-        "/generate - Request content generation\n"
-        "/preview - Check draft preview\n"
-        "/approve - Approval placeholder\n"
-        "/reject - Rejection placeholder\n\n"
-        "Note: Content generation, approval, and publishing "
-        "are not connected to the main bot yet."
+        "📚 COMMANDS\n\nPublic: /start /help /about\n\n"
+        "Admin: /admin /status /generate /preview /approve /reject\n\n"
+        "Workflow: Generate → Preview → Approve. Nothing is sent to the channel before approval."
     )
 
 
-async def about(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def about(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "🪷 PH ADMIN CONTROL BOT\n\n"
-        "A control panel for the Daily Current Affairs project.\n\n"
-        "The dashboard is operational when the bot is running. "
-        "Integration with the news, RTF, and quiz generator "
-        "is a separate step."
+        "Private approval dashboard for the Daily Current Affairs generator. "
+        "The admin bot uses its own token; publishing uses MAIN_BOT_TOKEN."
     )
 
 
-# ---------------- ADMIN DASHBOARD ----------------
-
-async def admin_dashboard(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update):
         return
-
-    await update.effective_message.reply_text(
-        "🛠 PH ADMIN DASHBOARD\n\n"
-        "Choose an action:",
-        reply_markup=dashboard_keyboard(),
-    )
+    await update.effective_message.reply_text("🛠 PH ADMIN DASHBOARD\n\nChoose an action:", reply_markup=dashboard_keyboard())
 
 
-# ---------------- ADMIN COMMANDS ----------------
-
-async def status(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update):
         return
-
+    state = load_state()
+    draft_status = state.get("status", "none")
+    generator_ready = bool(generator.BOT_TOKEN and generator.CHAT_ID and (generator.OPENROUTER_KEY or generator.GROQ_KEY))
     await update.effective_message.reply_text(
         "🟢 ADMIN BOT STATUS\n\n"
         "Admin Control Bot: Running\n"
-        "Dashboard: Available\n\n"
-        "Main content generator: Not connected\n"
-        "Draft preview system: Not connected\n"
-        "Approval workflow: Not connected\n"
-        "Automatic publishing: Not connected"
+        f"Generator configuration: {'Ready' if generator_ready else 'Missing required environment variables'}\n"
+        f"Pending draft: {'Yes' if draft_status == 'pending' else 'No'}\n"
+        f"Last workflow state: {draft_status}\n\n"
+        "Publishing is only triggered by /approve."
     )
 
 
-async def generate(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+# ---------------- GENERATION ----------------
+def generate_draft_sync() -> dict[str, Any]:
+    with workflow_lock:
+        existing = load_state()
+        if existing.get("status") == "pending":
+            raise RuntimeError("A draft is already awaiting approval. Use /preview or /reject first.")
+        if not generator.BOT_TOKEN:
+            raise RuntimeError("MAIN_BOT_TOKEN is missing. Set it to the Daily Current Affairs publishing bot token.")
+        if not generator.CHAT_ID:
+            raise RuntimeError("TELEGRAM_CHAT_ID is missing.")
+        if not (generator.OPENROUTER_KEY or generator.GROQ_KEY):
+            raise RuntimeError("Set OPENROUTER_API_KEY or GROQ_API_KEY.")
+
+        articles = generator.collect_news()
+        if not articles:
+            raise RuntimeError("No RSS articles were collected; stopped to avoid fabricated news.")
+        raw = generator.generate_bulletin(articles)
+        bulletin = generator.validate_bulletin(raw)
+        story_count = sum(len(section.get("stories", [])) for section in bulletin.get("sections", []))
+        if story_count == 0:
+            raise RuntimeError("No valid news stories remained after validation.")
+
+        state = {
+            "status": "pending",
+            "created_at": generator.datetime.now(generator.IST).isoformat(),
+            "story_count": story_count,
+            "quiz_count": len(bulletin.get("quiz", [])),
+            "bulletin": bulletin,
+        }
+        save_state(state)
+        return state
+
+
+async def generate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update):
         return
+    if pending_draft():
+        await update.effective_message.reply_text("⚠️ A draft is already waiting for approval. Use /preview or /reject before generating another.")
+        return
+    notice = await update.effective_message.reply_text("⏳ Collecting RSS news and generating the draft. This may take a few minutes; nothing will be published yet.")
+    try:
+        state = await asyncio.to_thread(generate_draft_sync)
+        await notice.edit_text(
+            "✅ DRAFT GENERATED — NOT PUBLISHED\n\n"
+            f"News stories: {state['story_count']}\nQuiz questions: {state['quiz_count']}\n\n"
+            "Use /preview to review it, then /approve to publish or /reject to discard."
+        )
+    except Exception as exc:
+        logger.exception("Draft generation failed")
+        await notice.edit_text(f"❌ Generation failed. Nothing was published.\n\nReason: {str(exc)[:1500]}")
 
-    await update.effective_message.reply_text(
-        "📝 GENERATION NOT CONNECTED\n\n"
-        "The main news and quiz generator has not been connected "
-        "to this dashboard yet.\n\n"
-        "No content has been generated or published."
-    )
 
-
-async def preview(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update):
         return
+    state = pending_draft()
+    if not state:
+        await update.effective_message.reply_text("👁 No pending draft is available. Use /generate first.")
+        return
+    await send_long_message(update, build_preview(state["bulletin"]))
 
-    await update.effective_message.reply_text(
-        "👁 DRAFT PREVIEW\n\n"
-        "The draft storage and preview system are not connected yet.\n\n"
-        "There is no draft available to preview."
-    )
+
+# ---------------- APPROVE / PUBLISH ----------------
+def publish_sync(state: dict[str, Any]) -> None:
+    bulletin = state["bulletin"]
+    # These functions use generator.BOT_TOKEN, which is MAIN_BOT_TOKEN on FadeHost.
+    generator.send_bulletin_messages(bulletin)
+    rtf_path = generator.save_rtf(bulletin)
+    generator.send_rtf_document(rtf_path)
+    quiz = bulletin.get("quiz", [])
+    if quiz:
+        generator.publish_quiz_polls(quiz)
 
 
-async def approve(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update):
         return
+    with workflow_lock:
+        state = load_state()
+        if state.get("status") != "pending" or not isinstance(state.get("bulletin"), dict):
+            await update.effective_message.reply_text("⚠️ No pending draft to approve. Use /generate first.")
+            return
+        state["status"] = "publishing"
+        state["approved_at"] = generator.datetime.now(generator.IST).isoformat()
+        save_state(state)
+    notice = await update.effective_message.reply_text("🚀 Approval received. Publishing the bulletin, RTF document, and quiz now…")
+    try:
+        await asyncio.to_thread(publish_sync, state)
+        with workflow_lock:
+            state["status"] = "published"
+            state.pop("bulletin", None)
+            save_state(state)
+        await notice.edit_text("✅ Published successfully: news bulletin, RTF document, and approved quiz polls.")
+    except Exception as exc:
+        logger.exception("Publishing failed or may be partially complete")
+        with workflow_lock:
+            state["status"] = "publishing_failed_check_channel"
+            state["error"] = str(exc)[:1000]
+            save_state(state)
+        await notice.edit_text(
+            "⚠️ Publishing stopped because Telegram/API returned an error. Some items may already have been sent, so I have disabled automatic retry to avoid duplicates. Check the channel before trying anything again.\n\n"
+            f"Error: {str(exc)[:1000]}"
+        )
 
-    await update.effective_message.reply_text(
-        "⚠️ APPROVAL UNAVAILABLE\n\n"
-        "The approval workflow is not connected to the publishing "
-        "system yet.\n\n"
-        "Nothing has been published."
-    )
 
-
-async def reject(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def reject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update):
         return
-
-    await update.effective_message.reply_text(
-        "ℹ️ REJECTION UNAVAILABLE\n\n"
-        "The draft management system is not connected yet.\n\n"
-        "No content has been changed."
-    )
+    with workflow_lock:
+        state = load_state()
+        if state.get("status") != "pending":
+            await update.effective_message.reply_text("ℹ️ There is no pending draft to reject.")
+            return
+        state["status"] = "rejected"
+        state["rejected_at"] = generator.datetime.now(generator.IST).isoformat()
+        state.pop("bulletin", None)
+        save_state(state)
+    await update.effective_message.reply_text("❌ Draft rejected and discarded. Nothing was published.")
 
 
 # ---------------- BUTTON HANDLER ----------------
-
-async def button_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-
     if query is None:
         return
-
     await query.answer()
-
     if not is_admin(update):
-        await query.message.reply_text(
-            "⛔ This dashboard is restricted to the administrator."
-        )
+        if query.message:
+            await query.message.reply_text("⛔ This dashboard is restricted to the administrator.")
         return
-
-    responses = {
-        "status": (
-            "🟢 ADMIN BOT STATUS\n\n"
-            "Admin Control Bot: Running\n"
-            "Dashboard: Available\n\n"
-            "Content generator: Not connected\n"
-            "Draft preview: Not connected\n"
-            "Approval workflow: Not connected\n"
-            "Publishing: Not connected"
-        ),
-        "generate": (
-            "📝 GENERATION NOT CONNECTED\n\n"
-            "The main content generator has not been integrated yet.\n"
-            "No content has been published."
-        ),
-        "preview": (
-            "👁 PREVIEW NOT AVAILABLE\n\n"
-            "The draft storage system has not been connected yet."
-        ),
-        "approve": (
-            "⚠️ APPROVAL NOT CONNECTED\n\n"
-            "Nothing has been published."
-        ),
-        "reject": (
-            "ℹ️ REJECTION NOT CONNECTED\n\n"
-            "No content has been changed."
-        ),
-        "help": (
-            "📚 ADMIN COMMANDS\n\n"
-            "/admin - Dashboard\n"
-            "/status - Bot status\n"
-            "/generate - Generate content\n"
-            "/preview - Preview draft\n"
-            "/approve - Approve draft\n"
-            "/reject - Reject draft"
-        ),
+    handlers = {
+        "status": status,
+        "generate": generate,
+        "preview": preview,
+        "approve": approve,
+        "reject": reject,
+        "help": help_command,
     }
-
-    response = responses.get(query.data)
-
-    if response is None:
-        await query.message.reply_text("Unknown dashboard action.")
+    handler = handlers.get(query.data)
+    if handler is None:
+        if query.message:
+            await query.message.reply_text("Unknown dashboard action.")
         return
+    await handler(update, context)
 
-    await query.message.reply_text(response)
 
-
-# ---------------- ERROR HANDLER ----------------
-
-async def error_handler(
-    update: object,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     error = context.error
-
     if error is not None:
-        logger.error(
-            "An error occurred while processing an update.",
-            exc_info=(
-                type(error),
-                error,
-                error.__traceback__,
-            ),
-        )
+        logger.error("An error occurred while processing an update.", exc_info=(type(error), error, error.__traceback__))
 
-
-# ---------------- MAIN ----------------
 
 def main() -> None:
     if not TOKEN:
-        raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN is missing from environment variables."
-        )
-
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing for the Admin Control Bot.")
     if not ADMIN_ID.isdigit():
-        raise RuntimeError(
-            "TELEGRAM_ADMIN_ID is missing or must be a numeric Telegram ID."
-        )
+        raise RuntimeError("TELEGRAM_ADMIN_ID is missing or must be a numeric Telegram ID.")
 
-    application = (
-        Application.builder()
-        .token(TOKEN)
-        .build()
-    )
-
-    # Public commands
+    application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("about", about))
-
-    # Administrator commands
-    application.add_handler(
-        CommandHandler("admin", admin_dashboard)
-    )
+    application.add_handler(CommandHandler("admin", admin_dashboard))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("generate", generate))
     application.add_handler(CommandHandler("preview", preview))
     application.add_handler(CommandHandler("approve", approve))
     application.add_handler(CommandHandler("reject", reject))
-
-    # Dashboard buttons
-    application.add_handler(
-        CallbackQueryHandler(button_handler)
-    )
-
-    # Error logging
+    application.add_handler(CallbackQueryHandler(button_handler))
     application.add_error_handler(error_handler)
-
     logger.info("Ph Admin Control Bot is starting...")
-
     application.run_polling()
 
 
