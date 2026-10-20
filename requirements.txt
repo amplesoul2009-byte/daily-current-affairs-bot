@@ -1,4 +1,4 @@
-requests
-feedparser
-Pillow
-python-telegram-bot>=20,<23
+requests>=2.31.0
+feedparser>=6.0.11
+Pillow>=10.0.0
+reportlab>=4.0.0
