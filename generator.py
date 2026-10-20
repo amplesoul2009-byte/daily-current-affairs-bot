@@ -758,9 +758,7 @@ def validate_bulletin(bulletin):
 # VALIDATE QUIZ QUESTIONS
 # =========================================================
 
-
-
-        def validate_quiz(raw_quiz):
+def validate_quiz(raw_quiz):
     if not isinstance(raw_quiz, list):
         return []
 
