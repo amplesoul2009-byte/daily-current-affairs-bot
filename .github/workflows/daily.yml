@@ -1,54 +1,43 @@
-name: Daily Current Affairs
+name: Daily Current Affairs - Validate
 
-'on':
+on:
   workflow_dispatch:
   schedule:
+    # 07:00 India time (01:30 UTC)
     - cron: "30 1 * * *"
 
 permissions:
-  contents: write
-
-concurrency:
-  group: daily-current-affairs
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  publish:
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-
-      - name: Run Daily Current Affairs Bot
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: python bot.py
-
-      - name: Commit generated archives
-        if: success()
+      - name: Compile all Python files
+        run: python -m py_compile admin_bot.py generator.py bot.py
+      - name: Check integration contracts
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add archives/
-          if ! git diff --cached --quiet; then
-            git commit -m "Update daily current affairs archives"
-            git push
-          else
-            echo "No archive changes to commit."
-          fi
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          for name in ("admin_bot.py", "generator.py", "bot.py"):
+              ast.parse(Path(name).read_text(encoding="utf-8"), filename=name)
+          admin = Path("admin_bot.py").read_text(encoding="utf-8")
+          gen = Path("generator.py").read_text(encoding="utf-8")
+          required = ("collect_news", "generate_bulletin", "validate_bulletin", "send_bulletin_messages", "save_rtf", "send_rtf_document", "publish_quiz_polls")
+          missing = [name for name in required if f"def {name}(" not in gen]
+          if missing:
+              raise SystemExit("Missing generator functions: " + ", ".join(missing))
+          if "import generator" not in admin or "/approve" not in admin:
+              raise SystemExit("Admin/generator approval integration check failed")
+          print("Syntax and integration contract checks passed. No news is published by this workflow.")
+          PY
