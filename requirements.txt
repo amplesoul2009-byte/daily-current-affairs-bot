@@ -1,0 +1,4 @@
+requests>=2.31,<3
+feedparser>=6.0.11,<7
+Pillow>=10.0,<13
+python-telegram-bot>=20,<23
