@@ -3,7 +3,7 @@ name: Daily Current Affairs - Validate
 on:
   workflow_dispatch:
   schedule:
-    # 07:00 India time (01:30 UTC)
+    # 07:00 AM IST (01:30 UTC)
     - cron: "30 1 * * *"
 
 permissions:
@@ -13,31 +13,62 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Compile all Python files
+
+      - name: Compile Python files
         run: python -m py_compile admin_bot.py generator.py bot.py
-      - name: Check integration contracts
+
+      - name: Check integration
         run: |
           python - <<'PY'
           import ast
           from pathlib import Path
+
           for name in ("admin_bot.py", "generator.py", "bot.py"):
-              ast.parse(Path(name).read_text(encoding="utf-8"), filename=name)
+              ast.parse(
+                  Path(name).read_text(encoding="utf-8"),
+                  filename=name
+              )
+
+          generator = Path("generator.py").read_text(encoding="utf-8")
           admin = Path("admin_bot.py").read_text(encoding="utf-8")
-          gen = Path("generator.py").read_text(encoding="utf-8")
-          required = ("collect_news", "generate_bulletin", "validate_bulletin", "send_bulletin_messages", "save_rtf", "send_rtf_document", "publish_quiz_polls")
-          missing = [name for name in required if f"def {name}(" not in gen]
+
+          required = (
+              "collect_news",
+              "generate_bulletin",
+              "validate_bulletin",
+              "send_bulletin_messages",
+              "save_rtf",
+              "send_rtf_document",
+              "publish_quiz_polls",
+          )
+
+          missing = [
+              name for name in required
+              if f"def {name}(" not in generator
+          ]
+
           if missing:
-              raise SystemExit("Missing generator functions: " + ", ".join(missing))
+              raise SystemExit(
+                  "Missing generator functions: " + ", ".join(missing)
+              )
+
           if "import generator" not in admin or "/approve" not in admin:
-              raise SystemExit("Admin/generator approval integration check failed")
-          print("Syntax and integration contract checks passed. No news is published by this workflow.")
+              raise SystemExit(
+                  "Admin/generator approval integration check failed"
+              )
+
+          print("Syntax and integration checks passed.")
+          print("This workflow does not publish news.")
           PY
