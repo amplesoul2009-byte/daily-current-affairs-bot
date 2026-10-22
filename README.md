@@ -1,108 +1,78 @@
-🪷 Daily Current Affairs By PH
+Daily Current Affairs By Ph — updated bot package
+This package implements the three agreed targets:
 
-A Telegram current-affairs project focused on banking and insurance exam preparation, including SBI PO, IBPS PO and RRB PO.
+Telegram news messages — numbered headline, concise explanation, exam points, original source link.
+RTF study notes — detailed notes with a compact visual for every story. A relevant image from the source is preferred; if unavailable, a small headline-based visual card is embedded instead of an unrelated image.
+Interactive Telegram quiz polls — 25–35 verified questions when supported by source material, four options, shuffled answer content with the correct index updated, 15-second poll, explanation, answer tracking, and separate group leaderboards.
+The daily news target is 30–40 stories when enough qualifying source material is available. The generator must not invent stories or facts to reach the target. RTF notes are generated for daily and monthly periods only; there is no weekly RTF command.
 
-Features
+Files
+generator.py — collection, source-grounded generation and validation, Telegram formatting, RTF generation, option shuffling, poll publishing, answer tracking and leaderboard calculations.
+admin_bot.py — private owner-only /generate → /preview → /approve workflow, rejection, and archives.
+public_runtime.py — public archive/category commands, quiz-poll commands, poll-answer listener and final leaderboard scheduler. It runs with the publishing bot token.
+requirements.txt — Python dependencies.
+test_quiz_config.py and test_requirements.py — offline checks; they do not publish anything to Telegram.
+Environment variables
+Required:
 
-- Exam-focused current affairs
-- AI-powered news summaries using Gemini and Groq
-- Source links for news items
-- Admin draft generation and preview
-- Owner approval before publishing
-- RTF study notes and Telegram quiz polls, when supported by the installed code
+TELEGRAM_BOT_TOKEN — token for the admin/control bot.
+TELEGRAM_ADMIN_ID — owner's numeric Telegram user ID.
+MAIN_BOT_TOKEN — token for the publishing/public bot. It must be different from TELEGRAM_BOT_TOKEN.
+TELEGRAM_CHAT_ID — target channel/group for the daily news bulletin and RTF document.
+At least one of GEMINI_API_KEY or GROQ_API_KEY.
+For independent group quiz polls and group-specific scoreboards, configure:
 
-Project Files
+APPROVED_GROUP_IDS — optional comma-separated group IDs already approved by the owner, for example -1001111111111,-1002222222222,-1003333333333.
+Groups can also request access in Telegram with /request_access. The request is accepted only from a verified group administrator/creator; the bot must be an administrator in the group to verify membership. The owner reviews /pending_groups, then uses /approve_group <chat_id> or /revoke_group <chat_id>. /groups lists the current group access state. These controls are stored in the persistent score database.
 
-- "admin_bot.py" — Admin commands and approval workflow
-- "generator.py" — News collection, AI generation and content creation
-- "bot.py" — Main or legacy bot entry point
-- "requirements.txt" — Python dependencies
-- ".github/workflows/daily.yml" — GitHub Actions workflow
+Optional:
 
-AI Configuration
+ARCHIVE_DIR — defaults to data/archive.
+DRAFT_FILE — defaults to data/current_draft.json.
+QUIZ_SCORE_DB — defaults to data/quiz_scores.sqlite3.
+GEMINI_MODEL, GROQ_MODEL, MAX_AGE_DAYS.
+Never put API keys or Telegram tokens in source code or commit them to GitHub. Set them as host secrets/environment variables.
 
-This project is intended to use Gemini and Groq only. OpenRouter is not required.
+Run
+Copy the package files into the same project folder in your repository/host.
+Install dependencies: python -m pip install -r requirements.txt.
+Configure the environment variables above.
+Run python admin_bot.py on an always-on host with persistent storage.
+In the private admin bot, use /status, /generate, /preview, and inspect the full draft. Use /approve only after reviewing quality; use /reject to discard it.
+The admin bot starts the public/publishing bot update listener in a separate thread. Only one running process may poll updates for MAIN_BOT_TOKEN. Do not run another polling process or an old scheduled bot with that same publishing token. The admin token and publishing token must remain separate.
 
-Configure these environment variables:
+The bot must be a member of every configured group and have permission to post polls/messages. Non-anonymous polls are required to track identifiable participant answers. If a deployment platform sleeps/restarts or its filesystem is ephemeral, poll-answer tracking and archives may be interrupted/lost; use an always-on host with persistent storage.
 
-GEMINI_API_KEY
-GROQ_API_KEY
-GEMINI_MODEL
-GROQ_MODEL
+Commands
+News/archive
+/today
+/yesterday
+/news YYYY-MM-DD
+/archive or /archive YYYY-MM-DD
+/banking, /economy, /insurance, /sebi, /nabard, /national, /international, /reports, /appointments, /defence, /environment
+Interactive quiz polls
+/quiz or /quiz YYYY-MM-DD — new interactive polls from the archived day's validated quiz.
+/quiz_weekly — polls from the last seven days of archived quiz questions.
+/quiz_monthly — polls from the current month's archived quiz questions.
+Period quiz commands publish polls only in the group where the command is run. The owner-approved daily quiz is sent to the configured APPROVED_GROUP_IDS groups.
 
-Use model names available to your accounts. Model availability can change.
+Group-specific leaderboards
+/leaderboard or /leaderboard_daily
+/leaderboard_weekly
+/leaderboard_monthly
+The final leaderboard for each quiz run is automatically posted separately in each group after the polls close. A weekly leaderboard is also posted on Sunday after a quiz closes, and a monthly leaderboard on the last calendar day of the month after a quiz closes. Commands can retrieve current period standings at any time.
 
-Never put API keys or Telegram bot tokens in this README or directly in your source code.
+Scores depend on Telegram delivering identifiable PollAnswer updates to the publishing bot. Anonymous polls cannot provide individual leaderboards.
 
-Telegram Configuration
+RTF notes
+/notes_daily or /notes_daily YYYY-MM-DD
+/monthly_notes or /monthly_notes YYYY-MM
+No weekly RTF notes are generated.
 
-Depending on the deployed code, the bot may require:
+Checks
+Run:
 
-TELEGRAM_BOT_TOKEN
-TELEGRAM_ADMIN_ID
-MAIN_BOT_TOKEN
-TELEGRAM_CHAT_ID
-
-The admin bot token and publishing bot token may be different.
-
-Important: GitHub Actions secrets and variables do not automatically update an external hosting service. Configure the required environment variables on the host running your admin bot, then restart the service.
-
-Admin Workflow
-
-1. Send "/start" to the admin bot.
-2. Send "/status" to check its reported status.
-3. Send "/generate" to create a draft.
-4. Send "/preview" to review the draft.
-5. Send "/approve" only after checking the content.
-6. Send "/reject" to reject unsuitable content.
-
-A successful status response does not prove that AI generation or publishing works.
-
-Nothing should be published when generation fails or when no draft is available for approval.
-
-Running the Project
-
-Install the dependencies:
-
-python -m pip install -r requirements.txt
-
-Check Python syntax:
-
-python -m py_compile admin_bot.py generator.py bot.py
-
-These commands do not test API keys, Telegram connectivity, AI generation or publishing.
-
-Hosting
-
-GitHub Actions can run scheduled jobs and validation workflows, but it cannot keep a normal workflow running indefinitely after the job finishes.
-
-If the admin bot uses Telegram long polling, run it as a persistent service on an always-on host.
-
-Do not run two instances polling Telegram with the same bot token.
-
-Troubleshooting
-
-Gemini HTTP 503
-
-The provider may be temporarily overloaded. Retry later and check that your selected model is available.
-
-Groq HTTP 404
-
-The requested model may be unavailable to your account. Check "GROQ_MODEL" in the actual hosting environment and restart the service.
-
-No pending draft
-
-Generation may have failed or the draft may not have been saved. Resolve the generation error before trying to preview or approve.
-
-Publishing fails
-
-Check the destination chat ID, publishing bot token, bot permissions and the deployed approval-to-publishing code.
-
-Content Quality
-
-- Prefer official and reliable sources.
-- Include original source links.
-- Do not invent facts, figures or appointments.
-- Avoid duplicate or irrelevant stories.
-- Review content before approving it.
-- Test publishing in a private group before using your main group.
+python -m py_compile admin_bot.py generator.py public_runtime.py test_quiz_config.py test_requirements.py
+python test_quiz_config.py
+python test_requirements.py
+These are offline syntax and logic tests only. They do not verify live feed availability, API keys, Telegram permissions, a live poll, or delivery to real groups. Run a private end-to-end test before enabling the bot in production.
