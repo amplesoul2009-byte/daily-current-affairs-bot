@@ -1,0 +1,22 @@
+DAILY CURRENT AFFAIRS BY PH — SAFE VOCABULARY INTEGRATION
+
+This step does NOT replace admin_bot.py or any existing module. It makes only additive insertions and creates a timestamped backup before writing.
+
+1. Keep the four vocabulary add-on files already copied into the repository.
+2. Copy integrate_vocabulary_addon.py into the repository root (same directory as admin_bot.py).
+3. From that directory run:
+   python integrate_vocabulary_addon.py
+4. It creates admin_bot.py.backup_before_vocabulary_YYYYMMDD_HHMMSS before editing.
+5. Validate syntax:
+   python -m py_compile admin_bot.py vocabulary_admin.py vocabulary_engine.py
+6. Make sure data/vocabulary_sources.txt exists and contains dated The Hindu URLs plus relevant text/excerpts. The .example file is only a template; generation will fail until real source material is supplied.
+7. Restart the admin bot and test in private chat:
+   /vocab_status
+   /vocab_generate
+   /vocab_preview
+   /vocab_approve
+   /vocab_publish <approved_group_id>
+
+The integration script adds the import, private /help entries, private command-menu entries, and handler registration before the existing broad CallbackQueryHandler. It is idempotent. If the expected source anchors differ in a newer admin_bot.py, it stops without modifying the file.
+
+IMPORTANT: This integration does not publish automatically. Generation creates a draft; human preview and approval are required; publishing requires an explicit confirmation button.
