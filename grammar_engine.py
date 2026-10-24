@@ -11,14 +11,19 @@ from pathlib import Path
 from typing import Any, Callable
 import generator
 
-ENGINE_VERSION = "2026-10-24-grammar-gemini-audit-v9-individual-recovery"
+ENGINE_VERSION = "2026-10-24-grammar-v10-unlimited-recovery-difficulty-quotas"
 IST = ZoneInfo("Asia/Kolkata")
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("GRAMMAR_DB_PATH", str(BASE_DIR / "data" / "grammar_quiz.sqlite3"))).expanduser()
 if not DB_PATH.is_absolute(): DB_PATH = BASE_DIR / DB_PATH
 DAILY_COUNTS = {"Basic": 30, "Banking Prelims": 30}
-MAX_GENERATION_ROUNDS = 7
+MAX_GENERATION_ROUNDS = None  # No hard generation-attempt cap; recovery continues until complete.
 MAX_AUDIT_ROUNDS = 4
+DIFFICULTY_TARGETS = {"Easy": 18, "Moderate": 36, "Difficult": 6}
+SECTION_DIFFICULTY_TARGETS = {
+    "Basic": {"Easy": 9, "Moderate": 18, "Difficult": 3},
+    "Banking Prelims": {"Easy": 9, "Moderate": 18, "Difficult": 3},
+}
 log = logging.getLogger(__name__)
 TOPICS = [
     "subject-verb agreement", "tenses", "articles", "prepositions", "pronouns",
@@ -64,7 +69,7 @@ def init_db():
     c.close()
 
 def _norm(s):
-    s=str(s or "").lower().replace("’", "'").replace("“", '"').replace("”", '"')
+    s=str(s or "").lower().replace("â€™", "'").replace("â€œ", '"').replace("â€", '"')
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s'-]", " ", s)).strip()
 
 def _question_hash(question): return hashlib.sha256(_norm(question).encode()).hexdigest()
@@ -90,14 +95,14 @@ def _clean_question(raw, level):
     opts=raw.get("options"); exp=re.sub(r"\s+"," ",str(raw.get("explanation","")).strip())
     topic=re.sub(r"\s+"," ",str(raw.get("topic","Grammar")).strip()) or "Grammar"
     diff=str(raw.get("difficulty","Moderate")).strip().title()
-    if diff not in {"Easy","Moderate","Difficult","Advanced"}: diff="Moderate"
+    if diff not in {"Easy","Moderate","Difficult"}: raise ValueError("Difficulty must be Easy, Moderate, or Difficult.")
     if len(q)<12: raise ValueError("Question stem is empty or too short.")
     if len(q)>280: raise ValueError("Question stem exceeds 280 characters.")
     dangling = re.search(r"\b(?:for|of|to|with|by|from|in|on|at|and|or|because|that|which|whose|the)\s*[\W_]*$", q, re.I)
     # A valid compound noun such as "passer-by" must not be mistaken for a
     # sentence ending in the dangling preposition "by".
     compound_ending_by = bool(re.search(r"\b[\w]+-by[.!?]?$", q, re.I))
-    if (dangling and not compound_ending_by) or q.endswith(("...", "…", "—", "-", ":")):
+    if (dangling and not compound_ending_by) or q.endswith(("...", "â€¦", "â€”", "-", ":")):
         raise ValueError("Question stem appears incomplete or truncated.")
     if not isinstance(opts,list) or len(opts)!=4: raise ValueError("Question must contain exactly four options.")
     opts=[re.sub(r"\s+"," ",str(x).strip()) if isinstance(x,(str,int,float)) else "" for x in opts]
@@ -105,17 +110,17 @@ def _clean_question(raw, level):
     if any(len(x)>100 for x in opts): raise ValueError("An option exceeds 100 characters.")
     if len({_normalize_option(x) for x in opts})!=4: raise ValueError("Question has duplicate options.")
     try: answer=int(raw.get("correct_option_id", raw.get("answer_index")))
-    except (TypeError,ValueError): raise ValueError("correct_option_id must be 0–3.")
-    if answer not in range(4): raise ValueError("correct_option_id must be 0–3.")
-    if not exp or len(exp)>200: raise ValueError("Explanation must contain 1–200 characters.")
-    return {"question":q,"options":opts,"correct_option_id":answer,"explanation":exp,"topic":topic[:80],"difficulty":diff,"level":level,"time_limit_seconds":{"Easy":10,"Moderate":15,"Difficult":20,"Advanced":25}[diff]}
+    except (TypeError,ValueError): raise ValueError("correct_option_id must be 0â€“3.")
+    if answer not in range(4): raise ValueError("correct_option_id must be 0â€“3.")
+    if not exp or len(exp)>200: raise ValueError("Explanation must contain 1â€“200 characters.")
+    return {"question":q,"options":opts,"correct_option_id":answer,"explanation":exp,"topic":topic[:80],"difficulty":diff,"level":level,"time_limit_seconds":{"Easy":10,"Moderate":15,"Difficult":20}[diff]}
 
 def _deterministic_quality_check(item):
     opts=item.get("options",[]); q=str(item.get("question","")).strip()
     if len(opts)!=4 or len({_normalize_option(x) for x in opts})!=4: raise ValueError("Question has duplicate or malformed options.")
     if not q.endswith(("?",".","!", "'", '"',")")): raise ValueError("Question stem needs clear ending punctuation.")
     if re.search(r"\b(?:choose|identify|select|find)\b.*\b(?:for|of|with)\s*$",q,re.I): raise ValueError("Question stem is incomplete.")
-    if item.get("correct_option_id") not in range(4): raise ValueError("Correct answer index is outside 0–3.")
+    if item.get("correct_option_id") not in range(4): raise ValueError("Correct answer index is outside 0â€“3.")
 
 def _stem_signature(q): return re.sub(r"\s+"," ",_norm(q)).strip()
 def _is_near_duplicate(first, second):
@@ -152,8 +157,9 @@ def _call_json(prompt):
     if not isinstance(result,dict): raise ValueError("Generator did not return a JSON object.")
     return result
 
-def _generate_level(level, count, topic_pool=None, recent_questions=None, repair_feedback=None, progress_callback=None):
-    # Keep each valid candidate; regenerate only missing/invalid slots.
+def _generate_level(level, count, topic_pool=None, recent_questions=None, repair_feedback=None,
+                   progress_callback=None, difficulty_targets=None):
+    'Generate until all requested slots pass validation; no fixed attempt cap.\n\n    Rejected stems are fed back to the provider, and optional difficulty targets\n    are enforced exactly. Provider outages are retried with capped backoff.'
     recent = list(recent_questions or [])
     history_questions, history_hashes = _recent_questions()
     blocked_stems = list(dict.fromkeys(history_questions + recent))[-500:]
@@ -161,22 +167,60 @@ def _generate_level(level, count, topic_pool=None, recent_questions=None, repair
     accepted = []
     accepted_hashes = set()
     failures = []
-    for attempt in range(1, MAX_GENERATION_ROUNDS + 1):
+    target_mix = None
+    if difficulty_targets is not None:
+        target_mix = {k: int(difficulty_targets.get(k, 0)) for k in ("Easy", "Moderate", "Difficult")}
+        if any(v < 0 for v in target_mix.values()) or sum(target_mix.values()) != count:
+            raise ValueError(f"{level}: difficulty target counts must be non-negative and sum to {count}; got {target_mix}.")
+    current_counts = {k: 0 for k in ("Easy", "Moderate", "Difficult")}
+    attempt = 0
+    while len(accepted) < count:
+        attempt += 1
         missing = count - len(accepted)
-        if missing <= 0: break
+        remaining_mix = None
+        if target_mix is not None:
+            remaining_mix = {k: target_mix[k] - current_counts[k] for k in target_mix}
+            if any(v < 0 for v in remaining_mix.values()):
+                raise ValueError(f"{level}: internal difficulty quota overflow: {current_counts} vs {target_mix}.")
+            if sum(remaining_mix.values()) != missing:
+                raise ValueError(f"{level}: internal difficulty quota mismatch: {remaining_mix}, missing={missing}.")
         if progress_callback:
-            try: progress_callback({"event":"attempt", "stage":f"Generating {level} questions", "attempt":attempt, "max_attempts":MAX_GENERATION_ROUNDS, "selected":len(accepted), "target":count})
-            except Exception: pass
-        prompt = f'''Create exactly {missing} original English grammar MCQs for Indian competitive exams.\nLevel: {level}\nTopic pool: {json.dumps(topic_pool or TOPIC_POOLS.get(level, TOPIC_POOLS["Basic"]), ensure_ascii=False)}\nAvoid these question stems and close paraphrases: {json.dumps((blocked_stems + [x["question"] for x in accepted])[-180:], ensure_ascii=False)}\nRepair guidance: {json.dumps((repair_feedback or [])[-12:], ensure_ascii=False)}\nReturn JSON only: {{"questions":[{{"question":"...","options":["...","...","...","..."],"correct_option_id":0,"explanation":"...","topic":"...","difficulty":"Easy|Moderate|Difficult|Advanced"}}]}}\nRequirements: exactly four distinct options, one unambiguous answer, zero-based answer index, explanation 1–200 characters, question <=280 characters, options <=100 characters, complete natural question stem, no duplicate stems, no dialect-dependent or disputed rules. Generate only the {missing} missing questions. Attempt {attempt}/{MAX_GENERATION_ROUNDS}.'''
+            try:
+                progress_callback({"event":"attempt", "stage":f"Generating {level} questions", "attempt":attempt,
+                                   "max_attempts":None, "selected":len(accepted), "target":count,
+                                   "difficulty_counts":dict(current_counts), "difficulty_remaining":remaining_mix})
+            except Exception:
+                pass
+        quota_instruction = (f"Exact remaining difficulty quota for this response: {json.dumps(remaining_mix)}. "
+                             "Each question must use the requested difficulty labels exactly.") if remaining_mix is not None else "Use only Easy, Moderate, or Difficult labels."
+        prompt = f'''Create exactly {missing} original English grammar MCQs for Indian competitive exams.
+Level: {level}
+Topic pool: {json.dumps(topic_pool or TOPIC_POOLS.get(level, TOPIC_POOLS["Basic"]), ensure_ascii=False)}
+{quota_instruction}
+Avoid these question stems and close paraphrases: {json.dumps((blocked_stems + [x["question"] for x in accepted])[-180:], ensure_ascii=False)}
+Repair guidance: {json.dumps((repair_feedback or [])[-12:], ensure_ascii=False)}
+Return JSON only: {{"questions":[{{"question":"...","options":["...","...","...","..."],"correct_option_id":0,"explanation":"...","topic":"...","difficulty":"Easy|Moderate|Difficult"}}]}}
+Requirements: exactly four distinct options, one unambiguous answer, zero-based answer index, explanation 1â€“200 characters, question <=280 characters, options <=100 characters, complete natural question stem, no duplicate stems, no dialect-dependent or disputed rules. Generate only the {missing} missing questions. This is recovery attempt {attempt}; do not reuse any excluded stem.
+'''
         try:
             result = generator.generate_ai_json(prompt)
             raw_list = result.get("questions") if isinstance(result, dict) else None
-            if not isinstance(raw_list, list): raise ValueError("Generator response has no questions list.")
+            if not isinstance(raw_list, list):
+                raise ValueError("Generator response has no questions list.")
         except Exception as exc:
             failures.append(f"attempt {attempt}: {str(exc)[:130]}")
+            if progress_callback:
+                try: progress_callback({"event":"retry", "stage":f"Retrying {level} generation", "attempt":attempt,
+                                       "max_attempts":None, "selected":len(accepted), "target":count,
+                                       "detail":str(exc)[:180]})
+                except Exception: pass
+            time.sleep(min(30, max(2, attempt * 2)))
             continue
+        newly_rejected = []
         for raw in raw_list:
-            if len(accepted) >= count: break
+            if len(accepted) >= count:
+                break
+            candidate_stem = str(raw.get("question", "")).strip() if isinstance(raw, dict) else ""
             try:
                 item = _clean_question(raw, level)
                 _deterministic_quality_check(item)
@@ -186,11 +230,26 @@ def _generate_level(level, count, topic_pool=None, recent_questions=None, repair
                 compare_stems = blocked_stems + [x["question"] for x in accepted]
                 if any(_is_near_duplicate(item["question"], stem) for stem in compare_stems):
                     raise ValueError("Near-duplicate question stem.")
-                accepted.append(item); accepted_hashes.add(digest)
+                if target_mix is not None and current_counts[item["difficulty"]] >= target_mix[item["difficulty"]]:
+                    raise ValueError(f"Difficulty quota already full for {item['difficulty']}.")
+                accepted.append(item)
+                accepted_hashes.add(digest)
+                current_counts[item["difficulty"]] += 1
             except (ValueError, TypeError, KeyError) as exc:
                 failures.append(str(exc)[:150])
-    if len(accepted) != count:
-        raise ValueError(f"{level}: recovered {len(accepted)}/{count} valid questions after {MAX_GENERATION_ROUNDS} attempts. Last issues: {' | '.join(failures[-6:])}")
+                if candidate_stem:
+                    newly_rejected.append(candidate_stem)
+        # Exclude rejected candidates in all future prompts, including near-duplicates
+        # and wrong-difficulty candidates, to reduce repetitive provider output.
+        for stem in newly_rejected:
+            if stem not in blocked_stems:
+                blocked_stems.append(stem)
+            blocked_hashes.add(_question_hash(stem))
+        blocked_stems = blocked_stems[-700:]
+        if len(accepted) < count:
+            time.sleep(min(5, attempt * 0.5))
+    if target_mix is not None and current_counts != target_mix:
+        raise ValueError(f"{level}: difficulty quotas not met: got {current_counts}, expected {target_mix}.")
     return accepted
 
 def _audit_questions(questions, level, recent_questions=None):
@@ -224,7 +283,14 @@ def _replace_indices(questions, indices, level, recent_questions, blocked_hashes
     rejected_stems = [questions[i]["question"] for i in slots]
     recent = list(recent_questions) + [q["question"] for q in retained] + rejected_stems
     feedback = list(repair_feedback or []) + ["Replace these rejected questions; do not paraphrase them: " + "; ".join(rejected_stems)]
-    replacements = _generate_level(level, len(slots), TOPIC_POOLS.get(level), recent, feedback, progress_callback)
+    repair_targets = {k: 0 for k in ("Easy", "Moderate", "Difficult")}
+    for slot in slots:
+        difficulty = questions[slot].get("difficulty", "Moderate")
+        if difficulty not in repair_targets:
+            difficulty = "Moderate"
+        repair_targets[difficulty] += 1
+    replacements = _generate_level(level, len(slots), TOPIC_POOLS.get(level), recent, feedback,
+                                   progress_callback, difficulty_targets=repair_targets)
     result = list(questions)
     for slot, replacement in zip(slots, replacements): result[slot] = replacement
     return result
@@ -299,7 +365,7 @@ def generate_daily_set(force=False, progress_callback=None):
             selected_by_level[level] = max(selected_by_level[level], min(DAILY_COUNTS[level], int(data.get("selected", 0))))
             attempt = data.get("attempt", 1); maximum = data.get("max_attempts", MAX_GENERATION_ROUNDS)
             report(data.get("stage", f"Generating {level} questions"), base_progress,
-                   data.get("detail", f"Generation attempt {attempt}/{maximum}"), "attempt")
+                   data.get("detail", f"Generation attempt {attempt} (unlimited recovery)" if maximum is None else f"Generation attempt {attempt}/{maximum}"), "attempt")
         except Exception:
             report(f"Generating {level} questions", base_progress, "Generating and validating candidates", "attempt")
     with _connect() as db:
@@ -317,7 +383,9 @@ def generate_daily_set(force=False, progress_callback=None):
         base_progress = 5 if level_idx==0 else 42
         report(f"Generating {level} questions", base_progress, f"Recovering individual valid candidates; target {count}")
         pool = TOPIC_POOLS.get(level, TOPIC_POOLS["Basic"])
-        candidates = _generate_level(level,count,pool,all_stems,progress_callback=lambda data, lvl=level, p=base_progress: level_progress(data, lvl, p))
+        candidates = _generate_level(level, count, pool, all_stems,
+                                      progress_callback=lambda data, lvl=level, p=base_progress: level_progress(data, lvl, p),
+                                      difficulty_targets=SECTION_DIFFICULTY_TARGETS[level])
         selected_by_level[level] = len(candidates)
         candidates = _audit_and_repair(candidates,level,all_stems,all_hashes,progress_callback)
         if len(candidates)!=count: raise ValueError(f"{level}: expected {count}, got {len(candidates)}; no draft saved.")
@@ -349,7 +417,13 @@ def generate_daily_set(force=False, progress_callback=None):
         for level, slots in by_level.items():
             other_stems=recent_questions+[q["question"] for i,q in enumerate(all_questions) if i not in set(slots)]+[all_questions[i]["question"] for i in slots]
             feedback=[f"Q{i+1}: "+next((x["reason"] for x in issues if int(x["index"])==i),"quality issue") for i in slots]
-            replacements=_generate_level(level,len(slots),TOPIC_POOLS.get(level),other_stems,feedback,progress_callback)
+            repair_targets = {k: 0 for k in ("Easy", "Moderate", "Difficult")}
+            for idx in slots:
+                difficulty = all_questions[idx].get("difficulty", "Moderate")
+                if difficulty not in repair_targets: difficulty = "Moderate"
+                repair_targets[difficulty] += 1
+            replacements = _generate_level(level, len(slots), TOPIC_POOLS.get(level), other_stems, feedback,
+                                           progress_callback, difficulty_targets=repair_targets)
             for idx,replacement in zip(slots,replacements): all_questions[idx]=replacement
     else:
         raise ValueError("Combined-set audit failed; no draft saved.")
@@ -361,6 +435,16 @@ def generate_daily_set(force=False, progress_callback=None):
         if digest in seen_hashes or any(_is_near_duplicate(cleaned["question"],s) for s in seen_stems):
             raise ValueError(f"Final duplicate detected at question {i+1}; no draft saved.")
         seen_hashes.add(digest); seen_stems.append(cleaned["question"]); all_questions[i]=cleaned
+    # Enforce exact section and global difficulty quotas before saving.
+    for level, expected in SECTION_DIFFICULTY_TARGETS.items():
+        actual = {d: sum(1 for q in all_questions if q.get("level") == level and q.get("difficulty") == d)
+                  for d in ("Easy", "Moderate", "Difficult")}
+        if actual != expected:
+            raise ValueError(f"Final {level} difficulty quota mismatch: got {actual}, expected {expected}; no draft saved.")
+    actual_total = {d: sum(1 for q in all_questions if q.get("difficulty") == d)
+                    for d in ("Easy", "Moderate", "Difficult")}
+    if actual_total != DIFFICULTY_TARGETS:
+        raise ValueError(f"Final difficulty quota mismatch: got {actual_total}, expected {DIFFICULTY_TARGETS}; no draft saved.")
     # Shuffle options without changing answer meaning.
     for item in all_questions:
         correct_text=item["options"][item["correct_option_id"]]
@@ -369,7 +453,7 @@ def generate_daily_set(force=False, progress_callback=None):
     selected_by_level.update({"Basic": 30, "Banking Prelims": 30}); validated_by_level.update({"Basic": 30, "Banking Prelims": 30})
     report("Saving unapproved grammar draft",96,"All checks passed; saving 60 questions")
     set_id,now=_save_draft(today,all_questions)
-    report("Draft saved — ready for human review",100,"60/60 questions saved; nothing published","completed")
+    report("Draft saved â€” ready for human review",100,"60/60 questions saved; nothing published","completed")
     return {"set_id":set_id,"quiz_date":today,"status":"draft","questions":all_questions,"created_at":now}
 
 def get_latest_set():
@@ -425,14 +509,14 @@ def publish_to_group(set_id,group_id):
         db.execute("INSERT INTO quiz_runs (quiz_id, created_at, expected_questions, group_ids, status, period, label) VALUES (?, ?, ?, ?, 'publishing', 'grammar', 'DAILY ENGLISH GRAMMAR')",(quiz_id,started,60,json.dumps([str(group_id)])))
     sent=0
     try:
-        generator.send_message(group_id,f"🪷 <b>DAILY ENGLISH GRAMMAR QUIZ</b>\n📅 {draft['quiz_date']}\n🟢 Basic: 30 | 🔵 Banking Prelims: 30\n60 questions • Difficulty-based timers\nCreated by PH")
+        generator.send_message(group_id,f"ðŸª· <b>DAILY ENGLISH GRAMMAR QUIZ</b>\nðŸ“… {draft['quiz_date']}\nðŸŸ¢ Basic: 30 | ðŸ”µ Banking Prelims: 30\n60 questions â€¢ Difficulty-based timers\nCreated by PH")
         for index,q in enumerate(questions,1):
             payload={"chat_id":str(group_id),"question":f"Q{index}. {q['question']}","options":json.dumps(q["options"],ensure_ascii=False),"type":"quiz","correct_option_id":str(int(q["correct_option_id"])),"is_anonymous":"false","allows_multiple_answers":"false","explanation":str(q.get("explanation",""))[:200],"open_period":str(int(q["time_limit_seconds"]))}
             result=generator.telegram_api("sendPoll",payload=payload)
             generator.register_poll(result,quiz_id,str(group_id),index,q["question"],int(q["correct_option_id"]),result.get("message_id")); sent+=1
             if index<len(questions):
                 time.sleep(int(q["time_limit_seconds"]))
-                generator.send_message(group_id,f"⏱️ <b>Q{index} closed.</b> Next question in 3 seconds…")
+                generator.send_message(group_id,f"â±ï¸ <b>Q{index} closed.</b> Next question in 3 secondsâ€¦")
                 time.sleep(3)
         with sqlite3.connect(generator.SCORE_DB) as db: db.execute("UPDATE quiz_runs SET created_at=?, status='published' WHERE quiz_id=?",(datetime.now(IST).isoformat(),quiz_id))
     except Exception:
