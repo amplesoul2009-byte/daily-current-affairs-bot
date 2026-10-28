@@ -215,6 +215,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/reject — discard pending/approved draft\n"
         "/cancel_today — back up/cancel today's workflow\n"
         "/refresh_workflow — recover a stuck workflow after explicit confirmation\n"
+        "/cancel_stuck_rtf — cancel only a stuck RTF delivery after confirmation\n"
         "/archive [YYYY-MM-DD] — list/retrieve archive\n\n"
         "GROUP ACCESS\n"
         "/pending_groups — list access requests\n"
@@ -847,6 +848,100 @@ async def cancel_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await notice.edit_text(f"❌ Cancellation did not finish. No new draft was generated.\n\nReason: {str(exc)[:1000]}")
 
 
+# ---------------- CANCEL ONLY A STUCK RTF DELIVERY ----------------
+def cancel_stuck_rtf_sync() -> dict[str, Any]:
+    """Back up and cancel a stuck RTF workflow without deleting Telegram content.
+
+    This only accepts an RTF delivery marked publishing/failed_check_channel.
+    It preserves bulletin/quiz delivery records and archives, records the old RTF
+    status, and unlocks /generate by marking the overall workflow cancelled.
+    It never retries or deletes Telegram messages or polls.
+    """
+    now = generator.datetime.now(generator.IST)
+    today = now.strftime("%Y-%m-%d")
+    stamp = now.strftime("%Y%m%d_%H%M%S")
+    backup_dir = DRAFT_FILE.parent / "recovered_workflows"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    with workflow_lock:
+        state = load_state()
+        if not state:
+            raise RuntimeError("No workflow state was found.")
+        deliveries = state.get("deliveries", {})
+        if not isinstance(deliveries, dict):
+            raise RuntimeError("Delivery records are missing or invalid; no changes were made.")
+        rtf = deliveries.get("rtf", {})
+        if not isinstance(rtf, dict):
+            raise RuntimeError("RTF delivery record is missing or invalid; no changes were made.")
+        old_rtf_status = str(rtf.get("status", "pending"))
+        if old_rtf_status not in ("publishing", "failed_check_channel"):
+            raise RuntimeError(
+                f"RTF is marked '{old_rtf_status}', not publishing/failed_check_channel. No changes were made."
+            )
+
+        backup_path = backup_dir / f"workflow_{today}_{stamp}_before_rtf_cancel.json"
+        suffix = 1
+        while backup_path.exists():
+            backup_path = backup_dir / f"workflow_{today}_{stamp}_before_rtf_cancel_{suffix}.json"
+            suffix += 1
+        backup_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        rtf["status_before_manual_cancel"] = old_rtf_status
+        rtf["status"] = "cancelled_manual_review"
+        rtf["cancelled_at"] = now.isoformat()
+        rtf["cancel_note"] = (
+            "Manual cancellation after backup. Delivery may have been partial. Do not retry old RTF "
+            "until every selected group has been checked. No messages, polls, or archives were deleted."
+        )
+        state["deliveries"] = deliveries
+        state["status"] = "cancelled"
+        state["cancelled_at"] = now.isoformat()
+        state["cancel_reason"] = "stuck_rtf_manual_cancel"
+        state["cancelled_backup"] = str(backup_path)
+        save_state(state)
+
+    return {
+        "date": today,
+        "backup": str(backup_path),
+        "old_rtf_status": old_rtf_status,
+        "bulletin_status": str((deliveries.get("bulletin") or {}).get("status", "unknown")) if isinstance(deliveries.get("bulletin", {}), dict) else "unknown",
+        "quiz_status": str((deliveries.get("quiz") or {}).get("status", "unknown")) if isinstance(deliveries.get("quiz", {}), dict) else "unknown",
+    }
+
+
+async def cancel_stuck_rtf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update):
+        return
+    if not context.args or " ".join(context.args).strip() != "CONFIRM_PARTIAL_DELIVERY_RISK":
+        await update.effective_message.reply_text(
+            "⚠️ CANCEL STUCK RTF ONLY\n\n"
+            "This command backs up the workflow, marks the stuck RTF delivery cancelled for manual review, "
+            "and unlocks /generate. Bulletin/quiz records are preserved. It does NOT delete Telegram posts, "
+            "polls, or archives and does NOT retry the RTF. The old RTF may already have reached some groups.\n\n"
+            "Check the selected groups first. If you accept the partial-delivery risk, send exactly:\n"
+            "/cancel_stuck_rtf CONFIRM_PARTIAL_DELIVERY_RISK"
+        )
+        return
+    notice = await update.effective_message.reply_text(
+        "⏳ Backing up workflow and cancelling only the stuck RTF delivery. No Telegram posts, polls, or archives will be deleted…"
+    )
+    try:
+        result = await asyncio.to_thread(cancel_stuck_rtf_sync)
+        await notice.edit_text(
+            "🛑 STUCK RTF MARKED CANCELLED — WORKFLOW UNLOCKED\n\n"
+            f"Previous RTF status: {result['old_rtf_status']}\n"
+            f"Bulletin status preserved: {result['bulletin_status']}\n"
+            f"Quiz status preserved: {result['quiz_status']}\n"
+            f"Backup: {result['backup']}\n\n"
+            "No Telegram messages, polls, or archives were deleted. The old RTF may have been delivered partially. "
+            "Do not republish it until you have checked the selected groups.\n"
+            "Next: /generate → /preview."
+        )
+    except Exception as exc:
+        logger.exception("Stuck RTF cancellation failed")
+        await notice.edit_text(f"❌ RTF cancellation did not complete. No new draft was generated.\n\nReason: {str(exc)[:1000]}")
+
+
 # ---------------- SAFE WORKFLOW RECOVERY ----------------
 def refresh_workflow_sync() -> dict[str, Any]:
     """Back up the stuck workflow and unlock generation without deleting posts/polls.
@@ -1341,6 +1436,7 @@ async def configure_command_visibility(application: Application) -> None:
         BotCommand("reject", "Reject draft"),
         BotCommand("cancel_today", "Back up/cancel today's workflow"),
         BotCommand("refresh_workflow", "Back up and unlock a stuck workflow"),
+        BotCommand("cancel_stuck_rtf", "Cancel a stuck RTF after confirmation"),
         BotCommand("archive", "List or retrieve archives"),
         BotCommand("pending_groups", "View group requests"),
         BotCommand("approve_group", "Approve a group by chat ID"),
@@ -1393,6 +1489,7 @@ def main() -> None:
     application.add_handler(CommandHandler("fix", fix_options))
     application.add_handler(CommandHandler("cancel_today", cancel_today))
     application.add_handler(CommandHandler("refresh_workflow", refresh_workflow))
+    application.add_handler(CommandHandler("cancel_stuck_rtf", cancel_stuck_rtf))
     application.add_handler(CommandHandler("approve", approve))
     application.add_handler(CommandHandler("publish", publish))
     application.add_handler(CommandHandler("publish_bulletin", publish_bulletin))
