@@ -1,0 +1,123 @@
+--- a/admin_bot.py
++++ b/admin_bot.py
+@@ -214,6 +214,7 @@
+         "/status — workflow and delivery status\n"
+         "/reject — discard pending/approved draft\n"
+         "/cancel_today — back up/cancel today's workflow\n"
++        "/refresh_workflow — recover a stuck workflow after explicit confirmation\n"
+         "/archive [YYYY-MM-DD] — list/retrieve archive\n\n"
+         "GROUP ACCESS\n"
+         "/pending_groups — list access requests\n"
+@@ -846,6 +847,96 @@
+         await notice.edit_text(f"❌ Cancellation did not finish. No new draft was generated.\n\nReason: {str(exc)[:1000]}")
+ 
+ 
++# ---------------- SAFE WORKFLOW RECOVERY ----------------
++def refresh_workflow_sync() -> dict[str, Any]:
++    """Back up the stuck workflow and unlock generation without deleting posts/polls.
++
++    This deliberately does not retry delivery, delete Telegram messages, delete quiz
++    polls, or move/overwrite archives. The caller must explicitly acknowledge the
++    possibility that the previous delivery was partial.
++    """
++    now = generator.datetime.now(generator.IST)
++    today = now.strftime("%Y-%m-%d")
++    stamp = now.strftime("%Y%m%d_%H%M%S")
++    backup_dir = DRAFT_FILE.parent / "recovered_workflows"
++    backup_dir.mkdir(parents=True, exist_ok=True)
++
++    with workflow_lock:
++        state = load_state()
++        current_status = str(state.get("status", "none"))
++        if not state or current_status in ("none", "cancelled", "rejected"):
++            raise RuntimeError(f"No active workflow to recover (status: {current_status}).")
++
++        backup_path = backup_dir / f"workflow_{today}_{stamp}.json"
++        # Avoid overwriting a prior backup if two commands happen in the same second.
++        suffix = 1
++        while backup_path.exists():
++            backup_path = backup_dir / f"workflow_{today}_{stamp}_{suffix}.json"
++            suffix += 1
++        backup_path.write_text(
++            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
++        )
++
++        # Keep the current content and delivery records for audit/status visibility.
++        # A later /generate replaces current_draft.json only after generation succeeds.
++        state["status"] = "cancelled"
++        state["recovered_at"] = now.isoformat()
++        state["recovery_backup"] = str(backup_path)
++        state["recovery_note"] = (
++            "Generation unlocked by explicit owner recovery. Previous delivery may be "
++            "partial; do not retry the old content without checking target groups. "
++            "No Telegram messages/polls or archive files were deleted by recovery."
++        )
++        save_state(state)
++
++    return {
++        "date": today,
++        "previous_status": current_status,
++        "backup": str(backup_path),
++        "deliveries": state.get("deliveries", {}),
++    }
++
++
++async def refresh_workflow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
++    if not await require_admin(update):
++        return
++    if not context.args or " ".join(context.args).strip() != "CONFIRM_PARTIAL_DELIVERY_RISK":
++        await update.effective_message.reply_text(
++            "⚠️ WORKFLOW RECOVERY\n\n"
++            "This unlocks /generate after backing up the current workflow. The previous "
++            "bulletin/RTF/quiz may have been delivered partially. This command does NOT "
++            "delete Telegram posts or polls and does NOT move archives.\n\n"
++            "First check the selected groups. If you accept the risk and want to preserve "
++            "the current workflow as a backup, send exactly:\n"
++            "/refresh_workflow CONFIRM_PARTIAL_DELIVERY_RISK"
++        )
++        return
++    notice = await update.effective_message.reply_text(
++        "⏳ Backing up the current workflow and unlocking generation. No Telegram posts, polls, or archives will be deleted…"
++    )
++    try:
++        result = await asyncio.to_thread(refresh_workflow_sync)
++        delivery_lines = []
++        deliveries = result.get("deliveries", {})
++        if isinstance(deliveries, dict):
++            for kind in ("bulletin", "rtf", "quiz"):
++                item = deliveries.get(kind, {})
++                if isinstance(item, dict):
++                    delivery_lines.append(f"• {kind}: {item.get('status', 'unknown')}")
++        await notice.edit_text(
++            "✅ WORKFLOW RECOVERED — GENERATION UNLOCKED\n\n"
++            f"Previous workflow status: {result['previous_status']}\n"
++            f"Backup: {result['backup']}\n\n"
++            "Preserved delivery status:\n"
++            + ("\n".join(delivery_lines) if delivery_lines else "• No delivery records found")
++            + "\n\n⚠️ Recovery did not delete or retry any content. Check groups before publishing a replacement.\n"
++            "Next: /generate → /preview → /approve. Do not republish the old RTF automatically."
++        )
++    except Exception as exc:
++        logger.exception("Workflow recovery failed")
++        await notice.edit_text(f"❌ Workflow recovery failed. No new draft was generated.\n\nReason: {str(exc)[:1000]}")
++
++
+ # ---------------- ARCHIVES ----------------
+ async def archive_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+     if not await require_admin(update):
+@@ -1249,6 +1340,7 @@
+         BotCommand("publish_quiz", "Publish polls to selected groups"),
+         BotCommand("reject", "Reject draft"),
+         BotCommand("cancel_today", "Back up/cancel today's workflow"),
++        BotCommand("refresh_workflow", "Back up and unlock a stuck workflow"),
+         BotCommand("archive", "List or retrieve archives"),
+         BotCommand("pending_groups", "View group requests"),
+         BotCommand("approve_group", "Approve a group by chat ID"),
+@@ -1300,6 +1392,7 @@
+     application.add_handler(CommandHandler("preview", preview))
+     application.add_handler(CommandHandler("fix", fix_options))
+     application.add_handler(CommandHandler("cancel_today", cancel_today))
++    application.add_handler(CommandHandler("refresh_workflow", refresh_workflow))
+     application.add_handler(CommandHandler("approve", approve))
+     application.add_handler(CommandHandler("publish", publish))
+     application.add_handler(CommandHandler("publish_bulletin", publish_bulletin))
